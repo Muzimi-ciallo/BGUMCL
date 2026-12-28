@@ -25,12 +25,16 @@ use crate::resource::helpers::curseforge::misc::{
   CURSEFORGE_API_KEY, is_curseforge_authenticated_url,
 };
 use crate::tasks::streams::desc::{PDesc, PStatus};
-use crate::tasks::streams::reporter::Reporter;
+use crate::tasks::streams::reporter::{Reporter, Sink};
 use crate::tasks::*;
 use crate::utils::fs::validate_sha1;
 use std::sync::OnceLock;
 
+mod reuse;
 mod source;
+mod transfer;
+
+use transfer::{DownloadClients, SpeedWatch};
 
 use crate::tasks::download::source::{FileSourceTracker, SourceFailureKind};
 
@@ -63,15 +67,16 @@ pub(crate) type RequestGate = Arc<AsyncMutex<Instant>>;
 struct TransferReport {
   bytes: i64,
   elapsed: Duration,
+  reconnect: bool,
 }
 
-struct CancelledDownloadCleanup {
+struct CancelledDownloadCleanup<S: Sink> {
   dest_path: PathBuf,
-  task_handle: Arc<RwLock<PTaskHandle>>,
+  task_handle: Arc<RwLock<PHandle<S, PTaskParam>>>,
   download_group: DownloadGroupStateHandle,
 }
 
-impl Drop for CancelledDownloadCleanup {
+impl<S: Sink> Drop for CancelledDownloadCleanup<S> {
   fn drop(&mut self) {
     let task_cancelled = self
       .task_handle
@@ -100,6 +105,7 @@ pub struct DownloadGroupState {
   stream_budget: Semaphore,
   target_connections: AtomicUsize,
   speed_state: Mutex<GroupSpeedState>,
+  local_files: reuse::LocalFiles,
 }
 
 struct GroupSpeedState {
@@ -131,6 +137,7 @@ impl DownloadGroupState {
       cancelled: AtomicBool::new(false),
       stream_budget: Semaphore::new(initial_connections),
       target_connections: AtomicUsize::new(initial_connections),
+      local_files: reuse::LocalFiles::default(),
       speed_state: Mutex::new(GroupSpeedState {
         last_sample_at: now,
         last_sample_bytes: 0,
@@ -293,18 +300,22 @@ fn is_curseforge_or_modrinth_url(url: &url::Url) -> bool {
 /// Build a download client that honors the user-configured proxy, so files
 /// from CurseForge / Modrinth CDNs can be downloaded in regions where they are
 /// blocked or slow without a proxy.
-fn build_download_client_with_proxy(
-  proxy_cfg: &crate::launcher_config::models::ProxyConfig,
+fn build_stream_client(
+  proxy_cfg: Option<&crate::launcher_config::models::ProxyConfig>,
 ) -> reqwest::Client {
+  // send() and each body read have separate timeouts. Never expire a healthy body.
   let mut builder = reqwest::Client::builder()
-    .timeout(Duration::from_secs(600))
     .connect_timeout(Duration::from_secs(10))
     .tcp_keepalive(Duration::from_secs(30))
     .tcp_nodelay(true)
     .pool_idle_timeout(Duration::from_secs(90))
     .pool_max_idle_per_host(128)
     .user_agent(DOWNLOAD_USER_AGENT);
-  if proxy_cfg.enabled {
+  #[cfg(test)]
+  {
+    builder = builder.no_proxy();
+  }
+  if let Some(proxy_cfg) = proxy_cfg.filter(|cfg| cfg.enabled) {
     let proxy_url = match proxy_cfg.selected_type {
       ProxyType::Http => format!("http://{}:{}", proxy_cfg.host, proxy_cfg.port),
       ProxyType::Socks => format!("socks5h://{}:{}", proxy_cfg.host, proxy_cfg.port),
@@ -920,6 +931,7 @@ impl DownloadTask {
       Ok(response) => {
         if let Ok(mut tracker) = source_tracker.lock() {
           tracker.record_response(&candidate, latency);
+          tracker.record_redirect(&candidate, response.url().as_str());
         }
         log::info!(
           "Download Engine V2 selected candidate in {} ms: {}",
@@ -939,24 +951,13 @@ impl DownloadTask {
   }
 
   async fn send_request(
-    app_handle: &AppHandle,
+    clients: &DownloadClients,
     current: i64,
     range_end: Option<i64>,
     candidate_offset: usize,
     source_tracker: &SourceTracker,
     request_gate: &RequestGate,
   ) -> BGUMCLResult<(reqwest::Response, String)> {
-    let proxy_cfg = app_handle
-      .state::<Mutex<LauncherConfig>>()
-      .lock()
-      .ok()
-      .map(|config| config.download.proxy.clone())
-      .filter(|config| config.enabled);
-    let plain_client = download_client().clone();
-    let proxy_client = proxy_cfg
-      .as_ref()
-      .map(build_download_client_with_proxy)
-      .unwrap_or_else(|| plain_client.clone());
     let candidates = source_tracker
       .lock()
       .map(|tracker| tracker.ordered_candidates(candidate_offset))
@@ -979,18 +980,7 @@ impl DownloadTask {
       tokio::time::sleep(delay).await;
     }
 
-    let choose_client = |candidate: &str| {
-      if proxy_cfg.is_some()
-        && url::Url::parse(candidate)
-          .ok()
-          .as_ref()
-          .is_some_and(is_curseforge_or_modrinth_url)
-      {
-        proxy_client.clone()
-      } else {
-        plain_client.clone()
-      }
-    };
+    let choose_client = |candidate: &str| clients.for_candidate(candidate);
 
     let mut index = 0usize;
     let mut last_error = None;
@@ -1082,7 +1072,7 @@ impl DownloadTask {
   }
 
   async fn create_resp_stream(
-    app_handle: &AppHandle,
+    clients: &DownloadClients,
     current: i64,
     candidate_offset: usize,
     source_tracker: &SourceTracker,
@@ -1095,7 +1085,7 @@ impl DownloadTask {
     bool,
   )> {
     let (resp, active_source) = Self::send_request(
-      app_handle,
+      clients,
       current,
       None,
       candidate_offset,
@@ -1186,12 +1176,14 @@ impl DownloadTask {
   }
 
   async fn download_segment(
-    app_handle: &AppHandle,
+    clients: &DownloadClients,
     part_path: &Path,
     segment_start: i64,
     segment_end: i64,
+    total_size: i64,
     source_offset: usize,
-    task_handle: &Arc<RwLock<PTaskHandle>>,
+    retries: usize,
+    task_handle: &Arc<RwLock<PHandle<impl Sink, PTaskParam>>>,
     limiter: Option<Limiter>,
     connection_semaphore: &Arc<Semaphore>,
     source_tracker: &SourceTracker,
@@ -1201,7 +1193,16 @@ impl DownloadTask {
     let expected_size = segment_end - segment_start + 1;
     tokio::fs::create_dir_all(part_path.parent().unwrap()).await?;
 
-    for attempt in 0..SEGMENT_DOWNLOAD_RETRIES {
+    let mut fresh = None;
+    for round in 0..=retries {
+      // One proactive switch is independent of the transport-failure budget.
+      let attempt = round - usize::from(fresh.is_some());
+      if attempt >= retries {
+        break;
+      }
+      if download_group.is_cancelled() || task_handle.read().unwrap().status().is_cancelled() {
+        return Err(BGUMCLError("Download cancelled".into()));
+      }
       let mut existing = tokio::fs::metadata(part_path)
         .await
         .map(|meta| meta.len() as i64)
@@ -1223,10 +1224,14 @@ impl DownloadTask {
         .map_err(|_| BGUMCLError("Download connection pool closed".to_string()))?;
       let _stream_guard = download_group.enter_stream();
       let (response, active_source) = match Self::send_request(
-        app_handle,
+        fresh.as_ref().unwrap_or(clients),
         request_start,
         Some(segment_end),
-        source_offset + attempt,
+        if fresh.is_some() {
+          0
+        } else {
+          source_offset + attempt
+        },
         source_tracker,
         request_gate,
       )
@@ -1237,17 +1242,21 @@ impl DownloadTask {
           // A stale piece can be larger than the current remote file or can
           // point past its end. PCL treats this as a bad resume point, not as
           // a permanent source failure.
-          let _ = tokio::fs::remove_file(part_path).await;
+          if existing > 0 && tokio::fs::remove_file(part_path).await.is_ok() {
+            let mut handle = task_handle.write().unwrap();
+            let remaining = handle.desc.current - existing;
+            handle.set_current(remaining);
+          }
           if let Ok(mut tracker) = source_tracker.lock() {
             tracker.reset_for_recovery();
           }
           continue;
         }
-        Err(err) if attempt + 1 < SEGMENT_DOWNLOAD_RETRIES => {
+        Err(err) if attempt + 1 < retries => {
           log::warn!(
             "Segment request failed (attempt {}/{}): {:?}",
             attempt + 1,
-            SEGMENT_DOWNLOAD_RETRIES,
+            retries,
             err
           );
           tokio::time::sleep(retry_delay(attempt)).await;
@@ -1263,6 +1272,7 @@ impl DownloadTask {
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("bytes "))
         .and_then(|value| value.split_once('/'))
+        .filter(|(_, total)| total.parse::<i64>().ok() == Some(total_size))
         .and_then(|(range, _)| range.split_once('-'))
         .and_then(|(start, end)| Some((start.parse::<i64>().ok()?, end.parse::<i64>().ok()?)))
         == Some((request_start, segment_end));
@@ -1270,11 +1280,11 @@ impl DownloadTask {
         if let Ok(mut tracker) = source_tracker.lock() {
           tracker.record_failure(&active_source, SourceFailureKind::Range);
         }
-        if attempt + 1 < SEGMENT_DOWNLOAD_RETRIES {
+        if attempt + 1 < retries {
           log::warn!(
             "Segment response mismatch (attempt {}/{}): expected range {}-{} and length {}, got range={} length={:?}",
             attempt + 1,
-            SEGMENT_DOWNLOAD_RETRIES,
+            retries,
             request_start,
             segment_end,
             expected_response_size,
@@ -1314,6 +1324,7 @@ impl DownloadTask {
           &mut last_report,
           download_group,
           LIMITED_DOWNLOAD_READ_TIMEOUT,
+          None,
         )
         .await
       } else {
@@ -1325,10 +1336,20 @@ impl DownloadTask {
           &mut last_report,
           download_group,
           DOWNLOAD_READ_TIMEOUT,
+          (attempt == 0 && retries > 1 && fresh.is_none())
+            .then(|| SpeedWatch::new(expected_response_size, true)),
         )
         .await
       };
       file.flush().await?;
+      // A broken stream can return before the 250 ms progress batch is sent.
+      // Its flushed bytes are still part of the next Range offset.
+      if pending_progress > 0 && copy_result.is_err() {
+        let mut handle = task_handle.write().unwrap();
+        if handle.status().is_in_progress() {
+          handle.report_progress_now(pending_progress);
+        }
+      }
       if let Ok(report) = &copy_result
         && let Ok(mut tracker) = source_tracker.lock()
       {
@@ -1338,11 +1359,24 @@ impl DownloadTask {
           transfer_started.elapsed().max(report.elapsed),
         );
       }
+      if let Ok(report) = &copy_result
+        && report.reconnect
+      {
+        log::info!(
+          "Resuming slow range on a fresh connection at byte {}",
+          request_start + report.bytes
+        );
+        fresh = Some(clients.isolated());
+        if let Ok(mut tracker) = source_tracker.lock() {
+          tracker.record_slow(&active_source);
+        }
+        continue;
+      }
       if let Err(err) = copy_result {
         if let Ok(mut tracker) = source_tracker.lock() {
           tracker.record_failure(&active_source, SourceFailureKind::Transfer);
         }
-        if attempt + 1 < SEGMENT_DOWNLOAD_RETRIES {
+        if attempt + 1 < retries {
           tokio::time::sleep(retry_delay(attempt)).await;
           continue;
         }
@@ -1356,7 +1390,7 @@ impl DownloadTask {
       if let Ok(mut tracker) = source_tracker.lock() {
         tracker.record_failure(&active_source, SourceFailureKind::Transfer);
       }
-      if attempt + 1 < SEGMENT_DOWNLOAD_RETRIES {
+      if attempt + 1 < retries {
         tokio::time::sleep(retry_delay(attempt)).await;
       }
     }
@@ -1370,17 +1404,19 @@ impl DownloadTask {
   async fn copy_segment_reader<R>(
     mut reader: R,
     file: &mut tokio::fs::File,
-    task_handle: &Arc<RwLock<PTaskHandle>>,
+    task_handle: &Arc<RwLock<PHandle<impl Sink, PTaskParam>>>,
     pending_progress: &mut i64,
     last_report: &mut Instant,
     download_group: &DownloadGroupState,
     read_timeout: Duration,
+    mut watch: Option<SpeedWatch>,
   ) -> BGUMCLResult<TransferReport>
   where
     R: AsyncRead + Unpin,
   {
     let started = Instant::now();
     let mut transferred = 0i64;
+    let mut reconnect = false;
     let mut buffer = vec![0u8; 256 * 1024];
     loop {
       loop {
@@ -1392,6 +1428,9 @@ impl DownloadTask {
           break;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
+        if let Some(watch) = &mut watch {
+          watch.reset();
+        }
       }
       let size = tokio::time::timeout(read_timeout, reader.read(&mut buffer))
         .await
@@ -1407,6 +1446,13 @@ impl DownloadTask {
       *pending_progress += size as i64;
       transferred = transferred.saturating_add(size as i64);
       download_group.record_bytes(size as i64);
+      if watch
+        .as_mut()
+        .is_some_and(|watch| watch.should_reconnect(size as i64, Instant::now()))
+      {
+        reconnect = true;
+        break;
+      }
       if last_report.elapsed() >= Duration::from_millis(250) {
         task_handle
           .write()
@@ -1425,16 +1471,18 @@ impl DownloadTask {
     }
     Ok(TransferReport {
       bytes: transferred,
+      reconnect,
       elapsed: started.elapsed(),
     })
   }
 
   async fn download_segmented(
-    app_handle: &AppHandle,
+    clients: &DownloadClients,
     dest_path: &Path,
     total_size: i64,
     segment_count: i64,
-    task_handle: &Arc<RwLock<PTaskHandle>>,
+    sha1: Option<&str>,
+    task_handle: &Arc<RwLock<PHandle<impl Sink, PTaskParam>>>,
     limiter: Option<Limiter>,
     connection_semaphore: &Arc<Semaphore>,
     source_tracker: &SourceTracker,
@@ -1444,9 +1492,14 @@ impl DownloadTask {
     let segment_size = (total_size + segment_count - 1) / segment_count;
     let part_dir = Self::segment_directory(dest_path);
     let marker_path = part_dir.join("meta");
-    let marker = format!("{total_size}:{segment_count}");
+    let marker = format!("{total_size}:{segment_count}:{}", sha1.unwrap_or_default());
     match tokio::fs::read_to_string(&marker_path).await {
       Ok(existing) if existing == marker => {}
+      // Older versions stored only length and range count. Keep their pieces
+      // when we can verify the assembled file against the manifest hash.
+      Ok(existing) if sha1.is_some() && existing == format!("{total_size}:{segment_count}") => {
+        tokio::fs::write(&marker_path, marker.as_bytes()).await?;
+      }
       Ok(_) | Err(_) => {
         if tokio::fs::try_exists(&part_dir).await.unwrap_or(false) {
           tokio::fs::remove_dir_all(&part_dir).await?;
@@ -1460,9 +1513,12 @@ impl DownloadTask {
     let existing_total = futures::future::join_all((0..segment_count).map(|index| {
       let part_path = part_dir.join(format!("part-{index}"));
       async move {
+        let expected = segment_size.min(total_size - index * segment_size);
         tokio::fs::metadata(part_path)
           .await
           .map(|meta| meta.len() as i64)
+          .ok()
+          .filter(|len| *len <= expected)
           .unwrap_or(0)
       }
     }))
@@ -1473,79 +1529,143 @@ impl DownloadTask {
     if existing_total != current {
       task_handle.write().unwrap().set_current(existing_total);
     }
-    let jobs = (0..segment_count)
-      .map(|index| {
-        let start = index * segment_size;
-        let end = ((index + 1) * segment_size - 1).min(total_size - 1);
-        let part_path = part_dir.join(format!("part-{index}"));
-        let handle = task_handle.clone();
-        let app_handle = app_handle.clone();
-        let limiter = limiter.clone();
-        async move {
-          Self::download_segment(
-            &app_handle,
-            &part_path,
-            start,
-            end,
-            0,
-            &handle,
-            limiter,
-            &connection_semaphore,
-            source_tracker,
-            &request_gate,
-            download_group,
-          )
-          .await
-        }
-      })
-      .collect::<Vec<_>>();
+    let run = |index: i64, pool, retries| {
+      let start = index * segment_size;
+      let end = ((index + 1) * segment_size - 1).min(total_size - 1);
+      let part_path = part_dir.join(format!("part-{index}"));
+      let offset = source_tracker
+        .lock()
+        .unwrap()
+        .segment_offset(index as usize);
+      let limiter = limiter.clone();
+      async move {
+        Self::download_segment(
+          pool,
+          &part_path,
+          start,
+          end,
+          total_size,
+          offset,
+          retries,
+          task_handle,
+          limiter,
+          connection_semaphore,
+          source_tracker,
+          request_gate,
+          download_group,
+        )
+        .await
+      }
+    };
 
-    // V2 starts all selected ranges immediately. The shared connection
-    // semaphore remains the hard global ceiling, while size-based segment
-    // counts keep a single file from taking the whole pool.
-    let mut pending = FuturesUnordered::from_iter(jobs);
-    while let Some(result) = pending.next().await {
-      result?;
+    // Do not drop successful siblings when one range exhausts its retries.
+    let mut pending = FuturesUnordered::from_iter((0..segment_count).map(|index| {
+      let job = run(index, clients, SEGMENT_DOWNLOAD_RETRIES);
+      async move { (index, job.await) }
+    }));
+    let mut failed = Vec::new();
+    while let Some((index, result)) = pending.next().await {
+      if let Err(error) = result {
+        if download_group.is_cancelled() || task_handle.read().unwrap().status().is_cancelled() {
+          return Err(error);
+        }
+        failed.push(index);
+      }
+    }
+    drop(pending);
+    // Repair only holes, serially, with a new pool. A server that has stopped
+    // honoring fixed ranges still has the ordinary resume path below.
+    if !failed.is_empty() {
+      let repair_pool = clients.isolated();
+      for index in failed {
+        log::info!("Repairing missing bytes in range {index}");
+        run(index, &repair_pool, 1).await?;
+      }
     }
 
     let mut output = tokio::fs::File::create(dest_path).await?;
     for index in 0..segment_count {
       let part_path = part_dir.join(format!("part-{index}"));
       let mut part = tokio::fs::File::open(part_path).await?;
-      tokio::io::copy(&mut part, &mut output).await?;
+      let expected = segment_size.min(total_size - index * segment_size);
+      if tokio::io::copy(&mut part, &mut output).await? != expected as u64 {
+        return Err(BGUMCLError(format!(
+          "Incomplete segment {index} during assembly"
+        )));
+      }
     }
     output.flush().await?;
     tokio::fs::remove_dir_all(part_dir).await?;
     Ok(())
   }
 
-  async fn future_impl(
-    self,
-    app_handle: AppHandle,
+  // Only a contiguous prefix is safe for an open-ended Range request.
+  // Never concatenate data across a missing piece or reuse a different version.
+  async fn restore_prefix(
+    dest: &Path,
+    total: i64,
+    count: i64,
+    sha1: Option<&str>,
+  ) -> BGUMCLResult<i64> {
+    let parts = Self::segment_directory(dest);
+    let marker = format!("{total}:{count}:{}", sha1.unwrap_or_default());
+    if tokio::fs::read_to_string(parts.join("meta"))
+      .await
+      .ok()
+      .as_ref()
+      != Some(&marker)
+    {
+      return Ok(0);
+    }
+    let mut output = tokio::fs::File::create(dest).await?;
+    let size = (total + count - 1) / count;
+    let mut offset = 0;
+    for index in 0..count {
+      let Ok(mut part) = tokio::fs::File::open(parts.join(format!("part-{index}"))).await else {
+        break;
+      };
+      let len = part.metadata().await?.len() as i64;
+      let expected = size.min(total - offset);
+      if len > expected || offset + len >= total {
+        break;
+      }
+      offset += tokio::io::copy(&mut part, &mut output).await? as i64;
+      if len != expected {
+        break;
+      }
+    }
+    output.flush().await?;
+    Ok(offset)
+  }
+
+  async fn future_impl<S: Sink + Send + Sync>(
+    p_handle: PHandle<S, PTaskParam>,
+    dest_path: PathBuf,
+    param: DownloadParam,
+    source_tracker: SourceTracker,
+    mut clients: DownloadClients,
     limiter: Option<Limiter>,
     connection_semaphore: Arc<Semaphore>,
     request_gate: RequestGate,
     download_group: DownloadGroupStateHandle,
   ) -> BGUMCLResult<(
     impl Future<Output = BGUMCLResult<()>> + Send,
-    Arc<RwLock<PTaskHandle>>,
+    Arc<RwLock<PHandle<S, PTaskParam>>>,
   )> {
-    let current = self.p_handle.desc.current;
-    let handle = Arc::new(RwLock::new(self.p_handle));
+    let current = p_handle.desc.current;
+    let importing = p_handle.desc.task_group.as_deref().is_some_and(|group| {
+      group.starts_with("game-client?") || group.starts_with("game-client-w-java?")
+    });
+    let handle = Arc::new(RwLock::new(p_handle));
     let task_handle = handle.clone();
-    let param = self.param.clone();
     Ok((
       async move {
         let _cancel_cleanup = CancelledDownloadCleanup {
-          dest_path: self.dest_path.clone(),
+          dest_path: dest_path.clone(),
           task_handle: task_handle.clone(),
           download_group: download_group.clone(),
         };
-        let source_tracker = Mutex::new(FileSourceTracker::new(Self::candidate_urls(
-          &app_handle,
-          &param,
-        )));
-        tokio::fs::create_dir_all(self.dest_path.parent().unwrap()).await?;
+        tokio::fs::create_dir_all(dest_path.parent().unwrap()).await?;
         {
           let mut task_handle = task_handle.write().unwrap();
           // The first ordinary response supplies the total length. Avoid a
@@ -1555,10 +1675,51 @@ impl DownloadTask {
           task_handle.mark_started();
         }
 
-        let mut resume_current = current;
+        // A persisted segmented task reports the sum of its parts. That sum
+        // must never be sent as a byte offset into an empty destination.
+        let parts = Self::segment_directory(&dest_path);
+        let mut has_parts = tokio::fs::try_exists(parts.join("meta")).await?;
+        if importing
+          && current == 0
+          && !has_parts
+          && !download_group.is_cancelled()
+          && let Some(bytes) = download_group
+            .local_files
+            .try_copy(&param, &dest_path)
+            .await
+        {
+          // Keep the ordinary task lifecycle, without counting local I/O as network bytes.
+          loop {
+            {
+              let mut handle = task_handle.write().unwrap();
+              if handle.status().is_cancelled() || download_group.is_cancelled() {
+                return Ok(());
+              }
+              if !handle.status().is_stopped() {
+                handle.set_total(bytes);
+                handle.set_current(bytes);
+                handle.mark_completed();
+                return Ok(());
+              }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+          }
+        }
+        let mut resume_current = if has_parts { 0 } else { current };
+        if has_parts && current != 0 {
+          task_handle.write().unwrap().set_current(0);
+        }
         let mut last_error = None;
         let total_attempts = SEGMENT_DOWNLOAD_RETRIES + RECOVERY_DOWNLOAD_ATTEMPTS;
-        for attempt in 0..total_attempts {
+        let mut reconnected = false;
+        for round in 0..=total_attempts {
+          let attempt = round - usize::from(reconnected);
+          if attempt >= total_attempts {
+            break;
+          }
+          if download_group.is_cancelled() || task_handle.read().unwrap().status().is_cancelled() {
+            return Ok(());
+          }
           let in_recovery_pass = attempt >= SEGMENT_DOWNLOAD_RETRIES;
           if attempt == SEGMENT_DOWNLOAD_RETRIES {
             // PCL-style final recovery: clear the short-lived source state and
@@ -1569,11 +1730,11 @@ impl DownloadTask {
               tracker.reset_for_recovery();
             }
             resume_current = 0;
-            let _ = tokio::fs::remove_file(&self.dest_path).await;
+            let _ = tokio::fs::remove_file(&dest_path).await;
             task_handle.write().unwrap().set_current(0);
             log::warn!(
               "Entering final single-stream recovery for {}",
-              self.dest_path.display()
+              dest_path.display()
             );
           }
           let group_slot = download_group.acquire_stream_slot().await?;
@@ -1585,7 +1746,7 @@ impl DownloadTask {
           let stream_guard = download_group.enter_stream();
           let (resp, total_progress, restart_from_zero, active_source, supports_ranges) =
             match Self::create_resp_stream(
-              &app_handle,
+              &clients,
               resume_current,
               0,
               &source_tracker,
@@ -1599,7 +1760,7 @@ impl DownloadTask {
                 // stale length would make every retry send the same invalid
                 // Range header and reproduce HTTP 416 forever.
                 resume_current = 0;
-                let _ = tokio::fs::remove_file(&self.dest_path).await;
+                let _ = tokio::fs::remove_file(&dest_path).await;
                 if let Ok(mut tracker) = source_tracker.lock() {
                   tracker.reset_for_recovery();
                 }
@@ -1625,6 +1786,7 @@ impl DownloadTask {
           let segment_count = Self::segment_count_for_size(total_progress);
           if !in_recovery_pass
             && attempt == 0
+            && !reconnected
             && effective_current == 0
             && supports_ranges
             && segment_count > 1
@@ -1638,14 +1800,16 @@ impl DownloadTask {
             log::info!(
               "Download Engine V2 starting {} ranges for {} ({} bytes)",
               segment_count,
-              self.dest_path.display(),
+              dest_path.display(),
               total_progress
             );
+            clients = clients.isolated();
             match Self::download_segmented(
-              &app_handle,
-              &self.dest_path,
+              &clients,
+              &dest_path,
               total_progress,
               segment_count,
+              param.sha1.as_deref(),
               &task_handle,
               limiter.clone(),
               &connection_semaphore,
@@ -1656,7 +1820,7 @@ impl DownloadTask {
             .await
             {
               Ok(()) => {
-                match Self::validate_sha1_async(self.dest_path.clone(), param.sha1.clone()).await {
+                match Self::validate_sha1_async(dest_path.clone(), param.sha1.clone()).await {
                   Ok(()) => {
                     task_handle.write().unwrap().mark_completed();
                     return Ok(());
@@ -1671,15 +1835,31 @@ impl DownloadTask {
               }
               Err(error) => {
                 log::warn!(
-                  "Segmented V2 download failed for {}; falling back to a clean stream: {:?}",
-                  self.dest_path.display(),
+                  "Segment repair failed for {}; falling back to a single stream: {:?}",
+                  dest_path.display(),
                   error
                 );
+                if download_group.is_cancelled()
+                  || task_handle.read().unwrap().status().is_cancelled()
+                {
+                  return Ok(());
+                }
                 last_error = Some(error);
+                has_parts = true;
+                resume_current = Self::restore_prefix(
+                  &dest_path,
+                  total_progress,
+                  segment_count,
+                  param.sha1.as_deref(),
+                )
+                .await?;
+                task_handle.write().unwrap().set_current(resume_current);
+                clients = clients.isolated();
+                continue;
               }
             }
-            let _ = tokio::fs::remove_dir_all(Self::segment_directory(&self.dest_path)).await;
-            let _ = tokio::fs::remove_file(&self.dest_path).await;
+            let _ = tokio::fs::remove_dir_all(&parts).await;
+            let _ = tokio::fs::remove_file(&dest_path).await;
             resume_current = 0;
             task_handle.write().unwrap().set_current(0);
             continue;
@@ -1687,17 +1867,22 @@ impl DownloadTask {
 
           let mut file = if effective_current == 0 {
             // File::create truncates any existing partial file when restarting.
-            tokio::fs::File::create(&self.dest_path).await?
+            tokio::fs::File::create(&dest_path).await?
           } else {
             let mut f = tokio::fs::OpenOptions::new()
               .write(true)
-              .open(&self.dest_path)
+              .open(&dest_path)
               .await?;
             f.seek(std::io::SeekFrom::Start(effective_current as u64))
               .await?;
             f
           };
-          task_handle.write().unwrap().set_total(total_progress);
+          if total_progress >= 0 {
+            task_handle
+              .write()
+              .unwrap()
+              .set_total(effective_current + total_progress);
+          }
           let stream = resp;
           let mut pending_progress = 0i64;
           let mut last_report = Instant::now();
@@ -1710,6 +1895,7 @@ impl DownloadTask {
               &mut last_report,
               &download_group,
               LIMITED_DOWNLOAD_READ_TIMEOUT,
+              None,
             )
             .await
           } else {
@@ -1721,15 +1907,31 @@ impl DownloadTask {
               &mut last_report,
               &download_group,
               DOWNLOAD_READ_TIMEOUT,
+              (!reconnected && supports_ranges && !in_recovery_pass && total_progress > 0)
+                .then(|| SpeedWatch::new(total_progress, false)),
             )
             .await
           };
           file.flush().await?;
           drop(file);
 
+          if let Ok(report) = &copy_result
+            && report.reconnect
+          {
+            resume_current = effective_current + report.bytes;
+            task_handle.write().unwrap().set_current(resume_current);
+            if let Ok(mut tracker) = source_tracker.lock() {
+              tracker.record_transfer(&active_source, report.bytes, report.elapsed);
+              tracker.record_slow(&active_source);
+            }
+            log::info!("Resuming slow file on a fresh connection at byte {resume_current}");
+            clients = clients.isolated();
+            reconnected = true;
+            continue;
+          }
           if let Err(err) = copy_result {
             if task_handle.read().unwrap().status().is_cancelled() {
-              tokio::fs::remove_file(&self.dest_path).await?;
+              tokio::fs::remove_file(&dest_path).await?;
               return Ok(());
             }
             if let Ok(mut tracker) = source_tracker.lock() {
@@ -1742,7 +1944,7 @@ impl DownloadTask {
             {
               tracker.record_transfer(&active_source, report.bytes, report.elapsed);
             }
-            let actual_size = tokio::fs::metadata(&self.dest_path)
+            let actual_size = tokio::fs::metadata(&dest_path)
               .await
               .map(|meta| meta.len() as i64)
               .unwrap_or(0);
@@ -1750,9 +1952,12 @@ impl DownloadTask {
               total_progress < 0 || actual_size == effective_current + total_progress;
             if expected_size_matches {
               let validation =
-                Self::validate_sha1_async(self.dest_path.clone(), param.sha1.clone()).await;
+                Self::validate_sha1_async(dest_path.clone(), param.sha1.clone()).await;
               match validation {
                 Ok(()) => {
+                  if has_parts {
+                    let _ = tokio::fs::remove_dir_all(&parts).await;
+                  }
                   task_handle.write().unwrap().mark_completed();
                   return Ok(());
                 }
@@ -1764,7 +1969,7 @@ impl DownloadTask {
                   // An invalid complete file is not a resumable prefix.
                   // Keeping it would request bytes beyond EOF on the next
                   // attempt and replace the integrity error with HTTP 416.
-                  tokio::fs::remove_file(&self.dest_path).await?;
+                  tokio::fs::remove_file(&dest_path).await?;
                 }
               }
             } else {
@@ -1779,7 +1984,7 @@ impl DownloadTask {
             }
           }
 
-          resume_current = tokio::fs::metadata(&self.dest_path)
+          resume_current = tokio::fs::metadata(&dest_path)
             .await
             .map(|meta| meta.len() as i64)
             .unwrap_or(0);
@@ -1805,9 +2010,35 @@ impl DownloadTask {
     impl Future<Output = BGUMCLResult<()>> + Send,
     Arc<RwLock<PTaskHandle>>,
   )> {
+    let (strategy, proxy) = {
+      let state = app_handle.state::<Mutex<LauncherConfig>>();
+      let config = state
+        .lock()
+        .map_err(|_| BGUMCLError("Download config unavailable".into()))?;
+      (
+        config.download.source.strategy.clone(),
+        config.download.proxy.clone(),
+      )
+    };
+    let sources = source::modrinth_sources(&self.param.src, &strategy);
+    let automatic = sources.is_some() && strategy == "auto";
+    let source_tracker = Mutex::new(
+      FileSourceTracker::new(
+        sources.unwrap_or_else(|| Self::candidate_urls(&app_handle, &self.param)),
+      )
+      .automatic_modrinth(automatic),
+    );
+    let clients = if automatic && limiter.is_none() && !proxy.enabled {
+      DownloadClients::for_modrinth(proxy)
+    } else {
+      DownloadClients::shared(proxy)
+    };
     Self::future_impl(
-      self,
-      app_handle,
+      self.p_handle,
+      self.dest_path,
+      self.param,
+      source_tracker,
+      clients,
       limiter,
       connection_semaphore,
       request_gate,
@@ -1816,6 +2047,9 @@ impl DownloadTask {
     .await
   }
 }
+
+#[cfg(test)]
+mod regression;
 
 #[cfg(test)]
 mod tests {

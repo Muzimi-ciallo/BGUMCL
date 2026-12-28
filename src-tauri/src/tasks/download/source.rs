@@ -1,5 +1,34 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
+use tauri::Url;
+
+// Only public Modrinth artifact URLs have interchangeable MCIM paths.
+// Do not copy signed query strings or credentials to a different host.
+pub(super) fn modrinth_sources(url: &Url, strategy: &str) -> Option<Vec<String>> {
+  if url.scheme() != "https"
+    || !matches!(
+      url.host_str(),
+      Some("cdn.modrinth.com" | "mod.mcimirror.top")
+    )
+    || !url.path().starts_with("/data/")
+    || !url.path().contains("/versions/")
+    || url.query().is_some()
+    || url.port().is_some()
+    || !url.username().is_empty()
+    || url.password().is_some()
+  {
+    return None;
+  }
+  let mut official = url.clone();
+  official.set_host(Some("cdn.modrinth.com")).ok()?;
+  let mut mirror = url.clone();
+  mirror.set_host(Some("mod.mcimirror.top")).ok()?;
+  let mut pair = vec![official.to_string(), mirror.to_string()];
+  if strategy == "mirror" {
+    pair.reverse();
+  }
+  Some(pair)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SourceFailureKind {
@@ -41,6 +70,8 @@ pub(crate) struct FileSourceTracker {
   health: HashMap<String, CandidateHealth>,
   preferred: Option<String>,
   cursor: usize,
+  auto_modrinth: bool,
+  mirror_redirected: bool,
 }
 
 impl FileSourceTracker {
@@ -55,6 +86,37 @@ impl FileSourceTracker {
       health: HashMap::new(),
       preferred: None,
       cursor: 0,
+      auto_modrinth: false,
+      mirror_redirected: false,
+    }
+  }
+
+  pub(super) fn automatic_modrinth(mut self, enabled: bool) -> Self {
+    self.auto_modrinth = enabled;
+    self
+  }
+
+  // Sample both routes with useful ranges instead of issuing extra probe requests.
+  pub(super) fn segment_offset(&self, index: usize) -> usize {
+    if self.auto_modrinth && !self.mirror_redirected {
+      index % 2
+    } else {
+      0
+    }
+  }
+
+  pub(super) fn record_redirect(&mut self, candidate: &str, final_url: &str) {
+    if self.auto_modrinth
+      && self
+        .candidates
+        .get(1)
+        .is_some_and(|mirror| mirror == candidate)
+      && self
+        .candidates
+        .first()
+        .is_some_and(|official| official == final_url)
+    {
+      self.mirror_redirected = true;
     }
   }
 
@@ -96,6 +158,22 @@ impl FileSourceTracker {
     {
       ordered.swap(0, index);
     }
+    if self.auto_modrinth
+      && ordered.len() == 2
+      && ordered
+        .iter()
+        .all(|url| self.wait_before_retry(url).is_zero())
+    {
+      let speed = |url: &String| self.health.get(url).map_or(0.0, |h| h.bytes_per_second);
+      if self.mirror_redirected {
+        // A 302 to the same CDN is not a second route. Keep it as a fallback.
+        if ordered.first() != self.candidates.first() {
+          ordered.swap(0, 1);
+        }
+      } else if speed(&ordered[0]) > 0.0 && speed(&ordered[1]) > speed(&ordered[0]) * 1.2 {
+        ordered.swap(0, 1);
+      }
+    }
     ordered
   }
 
@@ -125,7 +203,7 @@ impl FileSourceTracker {
   }
 
   pub(crate) fn record_transfer(&mut self, candidate: &str, bytes: i64, elapsed: Duration) {
-    if bytes <= 0 || elapsed.is_zero() {
+    if bytes < 64 * 1024 || elapsed.is_zero() {
       return;
     }
     let health = self.health.entry(candidate.to_string()).or_default();
@@ -135,6 +213,15 @@ impl FileSourceTracker {
     } else {
       health.bytes_per_second * 0.7 + speed * 0.3
     };
+  }
+
+  pub(super) fn record_slow(&mut self, candidate: &str) {
+    // Keep the old route available if its replacement fails. An MCIM redirect
+    // back to the official CDN only needs a new connection, not another hop.
+    if self.auto_modrinth && !self.mirror_redirected {
+      self.preferred = None;
+      self.cursor = usize::from(self.candidates.first().is_some_and(|url| url == candidate));
+    }
   }
 
   pub(crate) fn record_failure(&mut self, candidate: &str, kind: SourceFailureKind) {
