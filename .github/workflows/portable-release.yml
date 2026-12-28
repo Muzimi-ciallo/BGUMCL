@@ -55,7 +55,7 @@ jobs:
         run: |
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
           $name = "BGUMCL_${version}_windows_x86_64_portable.exe"
-          python scripts/release/bundle_portable_assets.py -p src-tauri/target/release -o $name BGUMCL.exe
+          python scripts/release/bundle_portable_assets.py --resources-config src-tauri/tauri.conf.json -p src-tauri/target/release -o $name BGUMCL.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Path artifacts -Force | Out-Null
           Copy-Item -LiteralPath "src-tauri/target/release/$name" -Destination artifacts

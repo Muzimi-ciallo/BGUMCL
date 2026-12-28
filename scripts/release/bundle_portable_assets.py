@@ -7,8 +7,10 @@ import sys
 import struct
 import zipfile
 import argparse
+import json
+from pathlib import Path
 
-def bundle_assets(basepath, executable_name, output_executable_name=None):
+def bundle_assets(basepath, executable_name, output_executable_name=None, resources_config=None):
     assets_path = os.path.join(basepath, "assets")
     executable_path = os.path.join(basepath, executable_name)
     if output_executable_name is None:
@@ -19,11 +21,25 @@ def bundle_assets(basepath, executable_name, output_executable_name=None):
     zip_stream = io.BytesIO()
 
     with zipfile.ZipFile(zip_stream, 'w', zipfile.ZIP_DEFLATED) as zipf:
-        for root, dirs, files in os.walk(assets_path):
-            for file in files:
-                file_path = os.path.join(root, file)
-                arcname = os.path.relpath(file_path, basepath)
-                zipf.write(file_path, arcname)
+        if resources_config:
+            config = Path(resources_config)
+            resources = json.loads(config.read_text(encoding="utf-8"))["bundle"]["resources"]
+            for pattern, target in resources.items():
+                files = sorted(config.parent.glob(pattern))
+                if not files:
+                    raise FileNotFoundError(pattern)
+                for source in files:
+                    dest = target + source.name if target.endswith("/") else target
+                    if not dest.startswith("assets/") or ".." in Path(dest).parts or dest in zipf.namelist():
+                        raise ValueError(f"Invalid or duplicate resource: {dest}")
+                    zipf.writestr(dest, source.read_bytes())
+            print("Bundled resources:", zipf.namelist())
+        else:
+            for root, dirs, files in os.walk(assets_path):
+                for file in files:
+                    file_path = os.path.join(root, file)
+                    arcname = os.path.relpath(file_path, basepath)
+                    zipf.write(file_path, arcname)
     zip_stream.seek(0)
 
     with open(executable_path,'rb') as f:
@@ -43,6 +59,7 @@ if __name__ == "__main__":
     parser.add_argument("executable_name", help="Name of the executable to patch")
     parser.add_argument("-p", "--path", default=".", help="Path to the executable and assets")
     parser.add_argument("-o", "--output", default=None, help="Name of the output patched executable")
+    parser.add_argument('--resources-config', help='Use the resource map in tauri.conf.json')
     args = parser.parse_args()
 
-    bundle_assets(args.path, args.executable_name, args.output)
+    bundle_assets(args.path, args.executable_name, args.output, args.resources_config)
