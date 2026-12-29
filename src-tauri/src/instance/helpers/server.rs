@@ -1,11 +1,11 @@
-use mc_server_status::{McClient, McError, ServerData, ServerEdition, ServerInfo, ServerStatus};
+use futures::{StreamExt, stream};
+use lite_mc_ping::{PingOptions, ServerAddress};
 use quartz_nbt::io::Flavor;
 use serde::{self, Deserialize, Serialize};
 use sjmcl_types::error::BGUMCLResult;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tauri::AppHandle;
-use tauri::async_runtime;
 
 use crate::instance::helpers::misc::get_instance_subdir_path_by_id;
 use crate::instance::models::misc::InstanceSubdirType;
@@ -113,52 +113,36 @@ pub async fn save_servers_to_nbt(path: &Path, servers: &[GameServerInfo]) -> BGU
 pub async fn query_servers_online(
   mut servers: Vec<GameServerInfo>,
 ) -> BGUMCLResult<Vec<GameServerInfo>> {
-  if servers.is_empty() {
-    return Ok(servers);
-  }
-
-  let servers_clone = servers.clone();
-
-  let results: Vec<(ServerInfo, Result<ServerStatus, McError>)> =
-    async_runtime::spawn_blocking(move || {
-      let rt = tokio::runtime::Runtime::new().unwrap();
-      rt.block_on(async {
-        let client = McClient::new()
-          .with_timeout(Duration::from_secs(5))
-          .with_max_parallel(10);
-
-        let server_infos: Vec<ServerInfo> = servers_clone
-          .iter()
-          .map(|sv| ServerInfo {
-            address: sv.ip.clone(),
-            edition: ServerEdition::Java,
-          })
-          .collect();
-
-        client.ping_many(&server_infos).await
-      })
-    })
-    .await?;
-
-  for (info, result) in results.into_iter() {
-    if let Some(server) = servers.iter_mut().find(|s| s.ip == info.address) {
+  let options = PingOptions {
+    measure_latency: true,
+    use_srv: true,
+    ..Default::default()
+  };
+  stream::iter(servers.iter_mut())
+    .for_each_concurrent(10, |server| async {
       server.is_queried = true;
-
-      if let Ok(status) = result
-        && let ServerData::Java(sv) = status.data
-      {
-        server.online = true;
-        server.latency = Some(status.latency.round() as u64);
-        server.players_online = sv.players.online as usize;
-        server.players_max = sv.players.max as usize;
-        server.description = sv.description.clone();
-
-        if let Some(favicon) = sv.favicon {
-          server.icon_src = favicon;
-        }
+      server.online = false;
+      server.latency = None;
+      let Ok(address) = server.ip.parse::<ServerAddress>() else {
+        return;
+      };
+      let Ok(Ok(info)) = tokio::time::timeout(
+        Duration::from_secs(5),
+        lite_mc_ping::ping(&address, &options),
+      )
+      .await
+      else {
+        return;
+      };
+      server.online = true;
+      server.latency = info.latency.map(|value| value.as_millis() as u64);
+      server.players_online = info.status.players.online as usize;
+      server.players_max = info.status.players.max as usize;
+      server.description = info.status.description;
+      if let Some(icon) = info.status.favicon {
+        server.icon_src = icon;
       }
-    }
-  }
-
+    })
+    .await;
   Ok(servers)
 }

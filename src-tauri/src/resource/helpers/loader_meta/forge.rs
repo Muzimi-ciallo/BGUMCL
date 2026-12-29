@@ -12,16 +12,23 @@ use crate::resource::models::{ModLoaderResourceInfo, ResourceError, ResourceType
 struct ForgeMetaItem {
   pub branch: Option<Value>,
   pub build: i64,
-  pub files: Vec<Value>,
+  pub files: Vec<ForgeFile>,
   pub mcversion: String,
   pub modified: String,
   pub version: String,
 }
 
-async fn get_forge_meta_by_game_version_bmcl(
+#[derive(Serialize, Deserialize, Default)]
+pub struct ForgeFile {
+  pub format: String,
+  pub category: String,
+  pub hash: String,
+}
+
+async fn fetch_forge_meta_bmcl(
   app: &AppHandle,
   game_version: &str,
-) -> BGUMCLResult<Vec<ModLoaderResourceInfo>> {
+) -> BGUMCLResult<Vec<ForgeMetaItem>> {
   let client = app.state::<reqwest::Client>();
   let url = get_download_api(SourceType::BMCLAPIMirror, ResourceType::ForgeMeta)?
     .join("minecraft/")?
@@ -29,21 +36,8 @@ async fn get_forge_meta_by_game_version_bmcl(
   match client.get(url).send().await {
     Ok(response) => {
       if response.status().is_success() {
-        if let Ok(mut manifest) = response.json::<Vec<ForgeMetaItem>>().await {
-          manifest.sort_by_key(|b| std::cmp::Reverse(b.build));
-          Ok(
-            manifest
-              .into_iter()
-              .map(|info| ModLoaderResourceInfo {
-                loader_type: ModLoaderType::Forge,
-                version: info.version,
-                description: info.modified,
-                // stable: true,
-                stable: None,
-                branch: info.branch.and_then(|v| v.as_str().map(String::from)),
-              })
-              .collect(),
-          )
+        if let Ok(manifest) = response.json::<Vec<ForgeMetaItem>>().await {
+          Ok(manifest)
         } else {
           Err(ResourceError::ParseError.into())
         }
@@ -53,6 +47,54 @@ async fn get_forge_meta_by_game_version_bmcl(
     }
     Err(_) => Err(ResourceError::NetworkError.into()),
   }
+}
+
+async fn get_forge_meta_by_game_version_bmcl(
+  app: &AppHandle,
+  game_version: &str,
+) -> BGUMCLResult<Vec<ModLoaderResourceInfo>> {
+  let mut manifest = fetch_forge_meta_bmcl(app, game_version).await?;
+  manifest.sort_by_key(|b| std::cmp::Reverse(b.build));
+  Ok(
+    manifest
+      .into_iter()
+      .map(|info| ModLoaderResourceInfo {
+        loader_type: ModLoaderType::Forge,
+        version: info.version,
+        description: info.modified,
+        stable: None,
+        branch: info.branch.and_then(|v| v.as_str().map(String::from)),
+      })
+      .collect(),
+  )
+}
+
+pub async fn get_legacy_forge_file(
+  app: &AppHandle,
+  game_version: &str,
+  loader_version: &str,
+  branch: Option<&str>,
+) -> Option<ForgeFile> {
+  // An unavailable or incomplete mirror index must not block the standard installer URL.
+  let manifest = fetch_forge_meta_bmcl(app, game_version).await.ok()?;
+  let meta = manifest.into_iter().find(|meta| {
+    let meta_branch = meta.branch.as_ref().and_then(Value::as_str);
+    meta.version == loader_version && meta_branch.unwrap_or("") == branch.unwrap_or("")
+  })?;
+  select_legacy_archive(meta.files)
+}
+
+fn select_legacy_archive(files: Vec<ForgeFile>) -> Option<ForgeFile> {
+  if files
+    .iter()
+    .any(|file| file.category == "installer" && file.format == "jar")
+  {
+    return None;
+  }
+  files
+    .into_iter()
+    .filter(|file| file.format == "zip" && matches!(file.category.as_str(), "universal" | "client"))
+    .min_by_key(|file| file.category != "universal")
 }
 
 async fn get_forge_meta_by_game_version_official(
@@ -83,4 +125,29 @@ pub async fn get_forge_meta_by_game_version(
     }
   }
   Err(ResourceError::NetworkError.into())
+}
+
+#[test]
+fn prefers_installer_then_universal_then_client() {
+  let file = |category: &str, format: &str| ForgeFile {
+    category: category.into(),
+    format: format.into(),
+    hash: String::new(),
+  };
+  assert!(
+    select_legacy_archive(vec![file("installer", "jar"), file("universal", "zip")]).is_none()
+  );
+  assert_eq!(
+    select_legacy_archive(vec![file("client", "zip"), file("universal", "zip")])
+      .unwrap()
+      .category,
+    "universal"
+  );
+  assert_eq!(
+    select_legacy_archive(vec![file("client", "zip"), file("src", "zip")])
+      .unwrap()
+      .category,
+    "client"
+  );
+  assert!(select_legacy_archive(vec![file("src", "zip")]).is_none());
 }

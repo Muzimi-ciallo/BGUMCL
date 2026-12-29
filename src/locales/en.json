@@ -534,7 +534,8 @@
     },
     "warning": {
       "mojang": "Java runtime from Mojang will be installed by BGUMCL into a specific directory.",
-      "oracle": "Downloading from Oracle may require login."
+      "oracle": "Downloading from Oracle may require login.",
+      "mojangUnavailable": "Mojang does not provide a Java runtime for the current platform. Choose another vendor."
     }
   },
   "DownloadModpackModal": {
@@ -2401,9 +2402,21 @@
           }
         }
       },
+      "fetchMojangJavaVersions": {
+        "error": {
+          "title": "Failed to retrieve available Mojang Java versions",
+          "description": {
+            "FETCH_ERROR": "Unable to retrieve the Mojang Java runtime list. Check your network connection."
+          }
+        }
+      },
       "downloadMojangJava": {
         "error": {
-          "title": "Failed to download Mojang Java runtime"
+          "title": "Failed to download Mojang Java runtime",
+          "description": {
+            "FETCH_ERROR": "Unable to retrieve the Mojang Java runtime list. Check your network connection.",
+            "MOJANG_JAVA_UNAVAILABLE": "Mojang does not provide this Java version for the current platform. Choose another vendor or add Java manually."
+          }
         }
       },
       "checkGameDirectory": {
@@ -2825,7 +2838,8 @@
             "FILE_CREATION_FAILED": "Failed to create target file",
             "NETWORK_ERROR": "Failed to connect to the server",
             "CLIENT_JSON_PARSE_ERROR": "Failed to parse instance version info",
-            "ASSET_INDEX_PARSE_ERROR": "Failed to parse asset index"
+            "ASSET_INDEX_PARSE_ERROR": "Failed to parse asset index",
+            "CURSE_FORGE_FILE_MANIFEST_PARSE_ERROR": "Invalid CurseForge file metadata after retrying all fallback sources"
           }
         }
       },

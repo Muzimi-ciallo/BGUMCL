@@ -5,6 +5,9 @@ use tauri::{AppHandle, Manager};
 use tauri_plugin_http::reqwest;
 
 use crate::instance::models::misc::ModLoaderType;
+use crate::resource::helpers::loader_meta::common::{
+  fetch_loader_versions_with_fallback, fetch_meta_game_versions,
+};
 use crate::resource::helpers::misc::get_download_api;
 use crate::resource::models::{ModLoaderResourceInfo, ResourceError, ResourceType, SourceType};
 
@@ -25,69 +28,61 @@ struct FabricLoaderInfo {
   pub stable: bool,
 }
 
+async fn fetch_fabric_loader_versions(
+  client: &reqwest::Client,
+  source_type: SourceType,
+  game_version: &str,
+) -> BGUMCLResult<Vec<ModLoaderResourceInfo>> {
+  let url = get_download_api(source_type, ResourceType::FabricMeta)?
+    .join("v2/versions/loader/")?
+    .join(game_version)?;
+  let response = client
+    .get(url)
+    .header("accept", "application/json")
+    .header("accept-encoding", "identity")
+    .send()
+    .await
+    .map_err(|_| ResourceError::NetworkError)?;
+  if !response.status().is_success() {
+    return Err(ResourceError::NetworkError.into());
+  }
+
+  let manifest = response
+    .json::<Vec<FabricMetaItem>>()
+    .await
+    .map_err(|_| ResourceError::ParseError)?;
+  Ok(
+    manifest
+      .into_iter()
+      .map(|info| ModLoaderResourceInfo {
+        loader_type: ModLoaderType::Fabric,
+        version: info.loader.version,
+        description: String::new(),
+        // stable: info.loader.stable,
+        stable: None,
+        branch: None,
+      })
+      .collect(),
+  )
+}
+
 pub async fn get_fabric_meta_by_game_version(
   app: &AppHandle,
   priority_list: &[SourceType],
   game_version: &str,
 ) -> BGUMCLResult<Vec<ModLoaderResourceInfo>> {
   let client = app.state::<reqwest::Client>();
-  let mut saw_parse_error = false;
-  for source_type in priority_list.iter() {
-    let url = get_download_api(*source_type, ResourceType::FabricMeta)?
-      .join("v2/versions/loader/")?
-      .join(game_version)?;
-    match client
-      .get(url.clone())
-      .header("accept", "application/json")
-      .header("accept-encoding", "identity")
-      .send()
-      .await
-    {
-      Ok(response) => {
-        if response.status().is_success() {
-          match response.bytes().await {
-            Ok(body) => match serde_json::from_slice::<Vec<FabricMetaItem>>(&body) {
-              Ok(manifest) => {
-                return Ok(
-                  manifest
-                    .into_iter()
-                    .map(|info| ModLoaderResourceInfo {
-                      loader_type: ModLoaderType::Fabric,
-                      version: info.loader.version,
-                      description: String::new(),
-                      // stable: info.loader.stable,
-                      stable: None,
-                      branch: None,
-                    })
-                    .collect(),
-                );
-              }
-              Err(error) => {
-                saw_parse_error = true;
-                log::warn!(
-                  "Fabric metadata JSON parse failed from {} ({} bytes): {}",
-                  url,
-                  body.len(),
-                  error
-                );
-              }
-            },
-            Err(error) => log::warn!("Fabric metadata body read failed from {}: {}", url, error),
-          }
-        } else {
-          log::warn!(
-            "Fabric metadata source {} returned HTTP {}",
-            url,
-            response.status()
-          );
-        }
-      }
-      Err(error) => log::warn!("Fabric metadata request failed for {}: {}", url, error),
-    }
-  }
-  if saw_parse_error {
-    Err(ResourceError::ParseError.into())
-  } else {
-    Err(ResourceError::NetworkError.into())
-  }
+  let client = client.inner();
+
+  fetch_loader_versions_with_fallback(
+    priority_list,
+    game_version,
+    |source_type| fetch_fabric_loader_versions(client, source_type, game_version),
+    |source_type| async move {
+      let url =
+        get_download_api(source_type, ResourceType::FabricMeta)?.join("v2/versions/game")?;
+      fetch_meta_game_versions(client, url).await
+    },
+  )
+  .await
 }

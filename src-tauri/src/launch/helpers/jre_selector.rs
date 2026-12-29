@@ -26,32 +26,67 @@ pub async fn select_java_runtime(
       .ok_or_else(|| LaunchError::SelectedJavaUnavailable.into());
   }
 
-  let mut min_version_req = get_minimum_java_version_by_game(app, instance, true).await;
+  let min_version_req =
+    get_minimum_java_version_by_game(app, instance, client_json_req, true).await;
 
-  if client_json_req > min_version_req {
-    min_version_req = client_json_req;
-  }
+  // LaunchWrapper-based Forge expects Java 8 and cannot use Java 9+ class loaders.
+  let legacy_forge = requires_java_8(instance);
+  best_runtime(
+    &java_list,
+    min_version_req,
+    tauri_plugin_os::arch(),
+    legacy_forge,
+  )
+  .cloned()
+  .ok_or_else(|| LaunchError::NoSuitableJava.into())
+}
 
-  let mut suitable_candidates = Vec::new();
-  for java in &java_list {
-    match java.major_version.cmp(&min_version_req) {
-      Ordering::Equal => return Ok(java.clone()),
-      Ordering::Greater => suitable_candidates.push(java.clone()),
-      _ => {}
-    }
-  }
+pub fn requires_java_8(instance: &Instance) -> bool {
+  matches!(
+    instance.mod_loader.loader_type,
+    crate::instance::models::misc::ModLoaderType::Forge
+      | crate::instance::models::misc::ModLoaderType::LegacyForge
+  ) && instance
+    .mod_loader
+    .version
+    .split('.')
+    .next()
+    .and_then(|v| v.parse::<u32>().ok())
+    .is_some_and(|v| v < 25)
+}
 
-  if suitable_candidates.is_empty() {
-    Err(LaunchError::NoSuitableJava.into())
-  } else {
-    suitable_candidates.sort_by_key(|j| j.major_version);
-    Ok(suitable_candidates[0].clone())
-  }
+fn best_runtime<'a>(
+  javas: &'a [JavaInfo],
+  minimum: i32,
+  arch: &str,
+  legacy_forge: bool,
+) -> Option<&'a JavaInfo> {
+  javas
+    .iter()
+    .filter(|java| java.major_version >= minimum && (!legacy_forge || java.major_version == 8))
+    .min_by_key(|java| {
+      (
+        java.major_version,
+        java.arch != arch,
+        matches!(java.arch.as_str(), "x86" | "arm"),
+      )
+    })
 }
 
 /// Get minimum java version requirement by game client version
 /// ref: https://zh.minecraft.wiki/w/Java%E7%89%88?variant=zh-cn#%E8%BD%AF%E4%BB%B6%E9%9C%80%E6%B1%82
 pub async fn get_minimum_java_version_by_game(
+  app: &AppHandle,
+  instance: &Instance,
+  client_json_req: i32,
+  fallback_fetch_remote: bool,
+) -> i32 {
+  get_minimum_java_version_by_client(app, instance, fallback_fetch_remote)
+    .await
+    .max(client_json_req)
+}
+
+async fn get_minimum_java_version_by_client(
   app: &AppHandle,
   instance: &Instance,
   fallback_fetch_remote: bool,
@@ -82,9 +117,39 @@ pub async fn get_minimum_java_version_by_game(
   if compare_game_versions(app, &instance.version, "21w19a", false).await >= Ordering::Equal {
     return 16;
   }
-  // 1.12(17w13a)+
-  if compare_game_versions(app, &instance.version, "17w13a", false).await >= Ordering::Equal {
-    return 8;
+  8
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  #[test]
+  fn auto_selection_prefers_required_major_and_native_arch() {
+    let javas =
+      [(21, "x86_64"), (17, "x86"), (17, "x86_64"), (8, "x86")].map(|(major_version, arch)| {
+        JavaInfo {
+          major_version,
+          arch: arch.into(),
+          ..Default::default()
+        }
+      });
+    assert_eq!(
+      best_runtime(&javas, 17, "x86_64", false).unwrap().arch,
+      "x86_64"
+    );
+    assert_eq!(
+      best_runtime(&javas, 18, "x86_64", false)
+        .unwrap()
+        .major_version,
+      21
+    );
+    assert!(best_runtime(&javas, 25, "x86_64", false).is_none());
+    assert!(best_runtime(&javas[..3], 8, "x86_64", true).is_none());
+    assert_eq!(
+      best_runtime(&javas, 8, "x86_64", true)
+        .unwrap()
+        .major_version,
+      8
+    );
   }
-  0
 }

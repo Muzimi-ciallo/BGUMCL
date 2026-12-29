@@ -13,6 +13,12 @@ codegen-units = 1
 [dependencies]
 comfy-table = "7"
 indicatif = "0.17"
-rmcp = { version = "1.7.0", features = ["client", "transport-streamable-http-client-reqwest"] }
-serde_json = "1.0"
+rmcp = { version = "3.12.1", default-features = false, features = [
+  "base64",
+  "macros",
+  "server",
+  "client",
+  "transport-streamable-http-client-reqwest",
+] }
+serde_json = "1.0.157"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

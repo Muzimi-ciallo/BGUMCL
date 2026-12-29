@@ -148,7 +148,7 @@ pub fn extract_overrides(file: &File, instance_path: &Path) -> BGUMCLResult<()> 
 
     for i in 0..archive.len() {
       let mut file = archive.by_index(i)?;
-      let archive_path = file.name().replace('\\', "/");
+      let archive_path = file.name()?.replace('\\', "/");
       let prefix_with_separator = format!("{prefix}/");
       let Some(relative_path) = archive_path.strip_prefix(&prefix_with_separator) else {
         continue;

@@ -1,3 +1,4 @@
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sjmcl_types::storage::Storage;
@@ -87,7 +88,7 @@ pub struct Player {
   pub auth_account: Option<String>,
   pub auth_server: Option<AuthServer>,
   pub access_token: Option<String>,
-  pub access_token_expires: Option<chrono::DateTime<chrono::Utc>>,
+  pub access_token_expires: Option<Timestamp>,
   pub refresh_token: Option<String>,
   pub textures: Vec<Texture>,
 }
@@ -159,7 +160,7 @@ pub struct PlayerInfo {
   pub auth_account: Option<String>,
   pub auth_server_url: Option<String>,
   pub access_token: Option<String>,
-  pub access_token_expires: Option<chrono::DateTime<chrono::Utc>>,
+  pub access_token_expires: Option<Timestamp>,
   pub refresh_token: Option<String>,
   pub textures: Vec<Texture>,
 }
@@ -367,3 +368,14 @@ pub enum AccountError {
 }
 
 impl std::error::Error for AccountError {}
+
+#[test]
+fn previous_token_expiration_timestamps_remain_readable() {
+  let expiry: Timestamp = serde_json::from_str(r#""2026-12-29T08:31:57.123Z""#).unwrap();
+  let offset: Timestamp = serde_json::from_str(r#""2026-12-29T16:31:57.123+08:00""#).unwrap();
+  assert_eq!(expiry, offset);
+  assert_eq!(
+    serde_json::to_string(&expiry).unwrap(),
+    r#""2026-12-29T08:31:57.123Z""#
+  );
+}

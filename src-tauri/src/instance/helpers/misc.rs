@@ -210,9 +210,7 @@ pub async fn continue_instance_creation(app: &AppHandle, task_group: &str) -> BG
       state.lock()?.insert(instance.id.clone(), instance.clone());
     }
     let result = match instance.mod_loader.loader_type {
-      ModLoaderType::Forge => {
-        download_forge_libraries(app, &priority_list, &instance, &mut client_info).await
-      }
+      ModLoaderType::Forge => download_forge_libraries(app, &mut instance, &mut client_info).await,
       ModLoaderType::NeoForge => {
         download_neoforge_libraries(app, &priority_list, &instance, &mut client_info).await
       }
@@ -227,7 +225,13 @@ pub async fn continue_instance_creation(app: &AppHandle, task_group: &str) -> BG
     }
     fs::write(&json_path, serde_json::to_vec_pretty(&client_info)?)?;
     instance.save_json_cfg().await?;
-    return Ok(());
+    if instance.mod_loader.status != ModLoaderStatus::Installed {
+      return Ok(());
+    }
+    app
+      .state::<Mutex<HashMap<String, Instance>>>()
+      .lock()?
+      .insert(instance.id.clone(), instance.clone());
   }
 
   let needs_optifine = instance
@@ -332,6 +336,12 @@ fn cleanup_pending_instance_creation(app: &AppHandle, task_group: &str, reason: 
   }
 }
 
+pub fn get_instance_native_libraries_dir(instance: &Instance, arch: &str) -> PathBuf {
+  instance
+    .version_path
+    .join(format!("natives-{}-{}", tauri_plugin_os::platform(), arch))
+}
+
 pub fn get_instance_subdir_paths(
   app: &AppHandle,
   instance: &Instance,
@@ -361,12 +371,6 @@ pub fn get_instance_subdir_paths(
         InstanceSubdirType::Screenshots => path.join("screenshots"),
         InstanceSubdirType::ServerResourcePacks => path.join("server-resource-packs"),
         InstanceSubdirType::ShaderPacks => path.join("shaderpacks"),
-        // native libraries extracted by BGUMCL
-        InstanceSubdirType::NativeLibraries => version_path.join(format!(
-          "natives-{}-{}",
-          tauri_plugin_os::platform(),
-          tauri_plugin_os::arch()
-        )),
       };
 
       // Create directory if it doesn't exist
@@ -469,7 +473,7 @@ async fn refresh_instance(
       let launcher_config = launcher_config_state.lock()?;
       get_source_priority_list(&launcher_config)
     };
-    if let Err(e) = {
+    let result: BGUMCLResult<()> = async {
       // Refreshing the instance list must be read-only.  In particular, do
       // not turn a stale NotDownloaded/DownloadFailed state into a new
       // download merely because the user clicked an instance.  Automatic
@@ -484,11 +488,11 @@ async fn refresh_instance(
         Ok(())
       } else {
         match cfg_read.mod_loader.status {
-          ModLoaderStatus::NotDownloaded => {
+          ModLoaderStatus::NotDownloaded | ModLoaderStatus::DownloadFailed => {
             match cfg_read.mod_loader.loader_type {
               ModLoaderType::Forge => {
                 cfg_read.mod_loader.status = ModLoaderStatus::Downloading;
-                download_forge_libraries(app, &priority_list, &cfg_read, &mut client_data).await?;
+                download_forge_libraries(app, &mut cfg_read, &mut client_data).await?;
               }
               ModLoaderType::NeoForge => {
                 cfg_read.mod_loader.status = ModLoaderStatus::Downloading;
@@ -504,17 +508,6 @@ async fn refresh_instance(
 
             Ok(())
           }
-          ModLoaderStatus::DownloadFailed => match cfg_read.mod_loader.loader_type {
-            ModLoaderType::Forge => {
-              cfg_read.mod_loader.status = ModLoaderStatus::Downloading;
-              download_forge_libraries(app, &priority_list, &cfg_read, &mut client_data).await
-            }
-            ModLoaderType::NeoForge => {
-              cfg_read.mod_loader.status = ModLoaderStatus::Downloading;
-              download_neoforge_libraries(app, &priority_list, &cfg_read, &mut client_data).await
-            }
-            _ => Ok(()),
-          },
           ModLoaderStatus::Downloading | ModLoaderStatus::Installing => {
             if is_first_run {
               // The instance failed to install mod loader during last run.
@@ -525,7 +518,9 @@ async fn refresh_instance(
           ModLoaderStatus::Installed => Ok(()),
         }
       }
-    } {
+    }
+    .await;
+    if let Err(e) = result {
       log::warn!("Failed to install mod loader for {}: {:?}", name, e);
       cfg_read.mod_loader.status = ModLoaderStatus::DownloadFailed;
       cfg_read.save_json_cfg().await?;

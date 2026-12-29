@@ -25,6 +25,19 @@ struct NeoforgeVersions {
   pub versions: Vec<String>,
 }
 
+fn matches_legacy_release(game_version: &str, major: i32, minor: i32) -> bool {
+  game_version == format!("1.{major}.{minor}")
+    || (minor == 0 && game_version == format!("1.{major}"))
+}
+
+#[test]
+fn release_id_may_omit_zero_patch() {
+  assert!(matches_legacy_release("1.21", 21, 0));
+  assert!(matches_legacy_release("1.21.0", 21, 0));
+  assert!(!matches_legacy_release("1.21", 21, 1));
+  assert!(matches_legacy_release("1.21.1", 21, 1));
+}
+
 // https://github.com/HMCL-dev/HMCL/blob/efd088e014bf1c113f7b3fdf73fb983087ae3f5e/HMCLCore/src/main/java/org/jackhuang/hmcl/download/neoforge/NeoForgeOfficialVersionList.java
 async fn get_neoforge_meta_by_game_version_official(
   app: &AppHandle,
@@ -139,7 +152,8 @@ async fn get_neoforge_meta_by_game_version_official(
           let patch: i32 = cap[3].parse()?;
 
           if game_version.starts_with("1.") {
-            game_version == format!("1.{}.{}", major, minor)
+            // Minecraft release IDs like 1.21 omit the zero patch component.
+            matches_legacy_release(game_version, major, minor)
           } else {
             let mut derived = if patch != 0 {
               format!("{}.{}.{}", major, minor, patch)

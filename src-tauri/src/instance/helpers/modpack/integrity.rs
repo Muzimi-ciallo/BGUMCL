@@ -292,7 +292,7 @@ fn read_archive(path: &Path, root: &Path) -> BGUMCLResult<ArchiveInfo> {
     let prefix = format!("{}/", prefix.replace('\\', "/").trim_matches('/'));
     for index in 0..archive.len() {
       let mut entry = archive.by_index(index)?;
-      let name = entry.name().replace('\\', "/");
+      let name = entry.name()?.replace('\\', "/");
       let Some(relative) = name.strip_prefix(&prefix) else {
         continue;
       };

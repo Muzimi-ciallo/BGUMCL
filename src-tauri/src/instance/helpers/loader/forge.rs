@@ -1,118 +1,167 @@
-use reqwest::redirect::Policy;
-use reqwest::{Client, Error};
+use cafebabe::constant_pool::{ConstantPoolItem, LiteralConstant};
 use serde::{Deserialize, Serialize};
-use sjmcl_types::error::{BGUMCLError, BGUMCLResult};
+use sjmcl_types::error::BGUMCLResult;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tauri::AppHandle;
-use tauri_plugin_http::reqwest;
 use url::Url;
 use zip::ZipArchive;
 
 use crate::instance::helpers::client_json::{
-  LibrariesValue, McClientInfo, reset_fields_from_patches,
+  DownloadsArtifact, DownloadsValue, LibrariesDownloads, LibrariesValue, McClientInfo,
+  reset_fields_from_patches,
 };
 use crate::instance::helpers::loader::common::add_library_entry;
 use crate::instance::helpers::misc::get_instance_subdir_paths;
-use crate::instance::models::misc::{Instance, InstanceError, InstanceSubdirType, ModLoader};
+use crate::instance::models::misc::{
+  Instance, InstanceError, InstanceSubdirType, ModLoader, ModLoaderStatus,
+};
 use crate::launch::helpers::file_validator::convert_library_name_to_path;
+use crate::resource::helpers::loader_meta::forge::get_legacy_forge_file;
 use crate::resource::helpers::misc::get_download_api;
 use crate::resource::models::{ResourceType, SourceType};
 use crate::tasks::PTaskParam;
 use crate::tasks::commands::schedule_progressive_task_group;
 use crate::tasks::download::DownloadParam;
 
-async fn fetch_bmcl_forge_installer_url(
-  root: Url,
-  game_version: &str,
-  loader_ver: &str,
-  branch: Option<&str>,
-) -> Result<String, Error> {
-  let client = Client::builder().redirect(Policy::limited(5)).build()?;
+pub(crate) const LEGACY_ARCHIVE: &str = "legacyForgeArchive";
 
-  let response = client
-    .get(root)
-    .query(&[
-      ("mcversion", game_version),
-      ("version", loader_ver),
-      ("branch", branch.unwrap_or("")),
-      ("category", "installer"),
-      ("format", "jar"),
-    ])
-    .send()
-    .await?;
+// The existing downloader derives mirror candidates from the official Maven URL.
+fn forge_file_url(
+  game: &str,
+  loader: &ModLoader,
+  category: &str,
+  format: &str,
+) -> BGUMCLResult<Url> {
+  let version = [
+    game,
+    &loader.version,
+    loader.branch.as_deref().unwrap_or(""),
+  ]
+  .into_iter()
+  .filter(|s| !s.is_empty())
+  .collect::<Vec<_>>()
+  .join("-");
+  if !version
+    .bytes()
+    .all(|c| c.is_ascii_alphanumeric() || b".-_+".contains(&c))
+  {
+    return Err(InstanceError::InvalidSourcePath.into());
+  }
+  Ok(
+    get_download_api(SourceType::Official, ResourceType::ForgeInstall)?
+      .join(&format!("{version}/forge-{version}-{category}.{format}"))?,
+  )
+}
 
-  let final_url = response.url().to_string();
-  Ok(final_url)
+// Additional client dependencies listed by the first Forge 1.6.1 installer (8.9.0.753).
+const EARLY_FORGE_LAUNCHWRAPPER_LIBRARIES: &[(&str, ResourceType, i64, &str)] = &[
+  (
+    "net.minecraft:launchwrapper:1.3",
+    ResourceType::Libraries,
+    17357,
+    "78049b4cc4611e812a8d2e27c08a295d15df1fba",
+  ),
+  (
+    "org.ow2.asm:asm-all:4.1",
+    ResourceType::Libraries,
+    214592,
+    "054986e962b88d8660ae4566475658469595ef58",
+  ),
+  (
+    "lzma:lzma:0.0.1",
+    ResourceType::Libraries,
+    5762,
+    "521616dc7487b42bef0e803bd2fa3faf668101d7",
+  ),
+  (
+    "org.scala-lang:scala-library:2.10.2",
+    ResourceType::ForgeMavenNew,
+    7121818,
+    "6ba65d12cd09d441083262d6f73d2257fec7c663",
+  ),
+  (
+    "org.scala-lang:scala-compiler:2.10.2",
+    ResourceType::ForgeMavenNew,
+    14411577,
+    "64c8b1380cc53d6850823d6e4e7ae984aa44ef9c",
+  ),
+];
+
+fn legacy_forge_coordinate(game_version: &str, loader: &ModLoader, category: &str) -> String {
+  format!(
+    "net.minecraftforge:forge:{}-{}:{}@zip",
+    game_version, loader.version, category
+  )
 }
 
 pub async fn install_forge_loader(
-  priority: &[SourceType],
+  app: &AppHandle,
   game_version: &str,
   loader: &ModLoader,
   lib_dir: PathBuf,
+  client_info: &mut McClientInfo,
   task_params: &mut Vec<PTaskParam>,
 ) -> BGUMCLResult<()> {
-  let loader_ver = &loader.version;
+  // Modern Forge always ships an installer. Avoid an additional mirror request.
+  let legacy_file = if loader
+    .version
+    .split('.')
+    .next()
+    .and_then(|v| v.parse::<u32>().ok())
+    .is_some_and(|v| v <= 8)
+  {
+    get_legacy_forge_file(app, game_version, &loader.version, loader.branch.as_deref()).await
+  } else {
+    None
+  };
+  let (category, format) = legacy_file
+    .as_ref()
+    .map(|file| (file.category.as_str(), file.format.as_str()))
+    .unwrap_or(("installer", "jar"));
+  let src = forge_file_url(game_version, loader, category, format)?;
 
-  let mut installer_url_opt: Option<Url> = None;
-  for source_type in priority.iter() {
-    if let Ok(root) = get_download_api(*source_type, ResourceType::ForgeInstall) {
-      let url_res: BGUMCLResult<Url> = match source_type {
-        SourceType::Official => {
-          let full_ver = vec![
-            game_version,
-            loader_ver,
-            loader.branch.as_ref().unwrap_or(&"".to_string()),
-          ]
-          .into_iter()
-          .filter(|s| !s.is_empty())
-          .collect::<Vec<_>>()
-          .join("-");
-          Ok(root.join(&format!("{full_ver}/forge-{full_ver}-installer.jar"))?)
-        }
-        SourceType::BMCLAPIMirror => {
-          let s = fetch_bmcl_forge_installer_url(
-            root,
-            game_version,
-            loader_ver,
-            loader.branch.as_deref(),
-          )
-          .await?;
-          Ok(Url::parse(&s)?)
-        }
-      };
-      if let Ok(url) = url_res {
-        installer_url_opt = Some(url);
-        break;
-      }
-    }
-  }
-
-  let installer_url = installer_url_opt.ok_or(BGUMCLError(
-    "failed to resolve Forge installer URL".to_string(),
-  ))?;
-
-  let installer_coord = format!("net.minecraftforge:forge:{}-installer", loader.version);
+  let installer_coord = legacy_file
+    .as_ref()
+    .map(|file| legacy_forge_coordinate(game_version, loader, &file.category))
+    .unwrap_or_else(|| format!("net.minecraftforge:forge:{}-installer", loader.version));
   let installer_rel = convert_library_name_to_path(&installer_coord, None)?;
   let installer_path = lib_dir.join(&installer_rel);
 
+  // Persist the selected archive across retries and restarts. A cached installer
+  // from a different instance must never decide which installation path to use.
+  client_info.downloads.remove(LEGACY_ARCHIVE);
+  let sha1 = if let Some(file) = legacy_file {
+    if file.hash.len() != 40 || !file.hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+      return Err(InstanceError::InstallProfileParseError.into());
+    }
+    let hash = file.hash.to_ascii_lowercase();
+    client_info.downloads.insert(
+      LEGACY_ARCHIVE.into(),
+      DownloadsValue {
+        url: src.to_string(),
+        sha1: hash.clone(),
+        ..Default::default()
+      },
+    );
+    Some(hash)
+  } else {
+    None
+  };
   task_params.push(PTaskParam::Download(DownloadParam {
-    src: installer_url,
-    dest: installer_path.clone(),
+    src,
+    dest: installer_path,
     filename: None,
-    sha1: None,
+    sha1,
   }));
-
   Ok(())
 }
 
 pub async fn download_forge_libraries(
   app: &AppHandle,
-  _priority: &[SourceType],
-  instance: &Instance,
+  instance: &mut Instance,
   client_info: &mut McClientInfo,
 ) -> BGUMCLResult<()> {
   let subdirs = get_instance_subdir_paths(
@@ -124,6 +173,35 @@ pub async fn download_forge_libraries(
   let [root_dir, lib_dir] = subdirs.as_slice() else {
     return Err(InstanceError::InvalidSourcePath.into());
   };
+  if let Some(archive) = client_info.downloads.get(LEGACY_ARCHIVE).cloned() {
+    let category = ["universal", "client"]
+      .into_iter()
+      .find(|category| {
+        forge_file_url(&instance.version, &instance.mod_loader, category, "zip")
+          .is_ok_and(|url| url.as_str() == archive.url)
+      })
+      .ok_or(InstanceError::InstallProfileParseError)?;
+    let tasks = prepare_legacy_forge(
+      instance,
+      root_dir,
+      lib_dir,
+      client_info,
+      category,
+      &archive.sha1,
+    )?;
+    if tasks.is_empty() {
+      instance.mod_loader.status = ModLoaderStatus::Installed;
+      return Ok(());
+    }
+    schedule_progressive_task_group(
+      app.clone(),
+      format!("forge-libraries?{}", instance.id),
+      tasks,
+      true,
+    )
+    .await?;
+    return Ok(());
+  }
   let mut task_params = vec![];
 
   let installer_coord = format!(
@@ -148,7 +226,7 @@ pub async fn download_forge_libraries(
   // Extract maven folder contents to lib_dir
   for i in 0..archive.len() {
     let mut file = archive.by_index(i)?;
-    let path = file.mangled_name();
+    let path = file.mangled_name()?;
     let outpath = if path.starts_with("maven/") {
       // Remove "maven/" prefix and join with lib_dir
       let relative_path = path.strip_prefix("maven/").unwrap();
@@ -443,6 +521,160 @@ pub async fn download_forge_libraries(
   Ok(())
 }
 
+fn prepare_legacy_forge(
+  instance: &Instance,
+  root_dir: &Path,
+  lib_dir: &Path,
+  client_info: &mut McClientInfo,
+  category: &str,
+  sha1: &str,
+) -> BGUMCLResult<Vec<PTaskParam>> {
+  let name = legacy_forge_coordinate(&instance.version, &instance.mod_loader, category);
+  let path = convert_library_name_to_path(&name, None)?;
+  let archive_path = lib_dir.join(&path);
+  if !archive_path.is_file() {
+    return Err(InstanceError::LoaderInstallerNotFound.into());
+  }
+  crate::utils::fs::validate_sha1(archive_path.clone(), sha1.to_string())?;
+  let mut archive = ZipArchive::new(File::open(&archive_path)?)?;
+  let url = forge_file_url(&instance.version, &instance.mod_loader, category, "zip")?;
+
+  let mut patch = McClientInfo {
+    id: "forge".to_string(),
+    version: Some(instance.mod_loader.version.clone()),
+    priority: Some(30000),
+    inherits_from: Some(instance.version.clone()),
+    libraries: vec![LibrariesValue {
+      name,
+      downloads: Some(LibrariesDownloads {
+        artifact: Some(DownloadsArtifact {
+          path,
+          url: url.to_string(),
+          sha1: sha1.to_string(),
+          size: fs::metadata(&archive_path)?.len() as i64,
+        }),
+        ..Default::default()
+      }),
+      ..Default::default()
+    }],
+    ..Default::default()
+  };
+  let tasks = if archive
+    .index_for_name("cpw/mods/fml/common/launcher/FMLTweaker.class")
+    .is_some()
+  {
+    // Early 1.6.1 archives use LaunchWrapper and bundle their deobfuscation data.
+    let arguments = client_info
+      .minecraft_arguments
+      .as_deref()
+      .ok_or(InstanceError::InstallProfileParseError)?;
+    patch.main_class = Some("net.minecraft.launchwrapper.Launch".into());
+    patch.minecraft_arguments = Some(format!(
+      "{arguments} --tweakClass cpw.mods.fml.common.launcher.FMLTweaker"
+    ));
+    let mut tasks = Vec::new();
+    // Archives without an installer profile need these dependencies added explicitly.
+    for &(name, resource_type, size, sha1) in EARLY_FORGE_LAUNCHWRAPPER_LIBRARIES {
+      let path = convert_library_name_to_path(name, None)?;
+      let url = get_download_api(SourceType::Official, resource_type)?.join(&path)?;
+      patch.libraries.push(LibrariesValue {
+        name: name.to_string(),
+        downloads: Some(LibrariesDownloads {
+          artifact: Some(DownloadsArtifact {
+            path: path.clone(),
+            url: url.to_string(),
+            sha1: sha1.to_string(),
+            size,
+          }),
+          ..Default::default()
+        }),
+        ..Default::default()
+      });
+      tasks.push(PTaskParam::Download(DownloadParam {
+        src: url,
+        dest: lib_dir.join(path),
+        filename: None,
+        sha1: Some(sha1.to_string()),
+      }));
+    }
+    tasks
+  } else {
+    // Pre-LaunchWrapper Forge overrides vanilla classes directly through the classpath.
+    get_legacy_fml_library_tasks(&mut archive, root_dir)?
+  };
+  client_info.patches.retain(|old| old.id != "forge");
+  client_info.patches.push(patch);
+  reset_fields_from_patches(client_info);
+
+  Ok(tasks)
+}
+
+fn get_legacy_fml_library_tasks(
+  archive: &mut ZipArchive<File>,
+  root_dir: &Path,
+) -> BGUMCLResult<Vec<PTaskParam>> {
+  let mut bytes = Vec::new();
+  match archive.by_name("cpw/mods/fml/relauncher/CoreFMLLibraries.class") {
+    Ok(mut file) => {
+      file.read_to_end(&mut bytes)?;
+    }
+    Err(zip::result::ZipError::FileNotFound) => return Ok(Vec::new()),
+    Err(error) => return Err(error.into()),
+  }
+  let class = cafebabe::parse_class(&bytes).map_err(|_| InstanceError::InstallProfileParseError)?;
+  let strings = class
+    .constantpool_iter()
+    .filter_map(|item| match item {
+      ConstantPoolItem::LiteralConstant(LiteralConstant::String(value)) => Some(value.into_owned()),
+      _ => None,
+    })
+    .collect::<Vec<_>>();
+
+  // CoreFMLLibraries declares parallel filename/hash arrays in constant-pool order.
+  let names = strings
+    .iter()
+    .filter(|value| value.ends_with(".jar") || value.ends_with(".zip"))
+    .cloned()
+    .collect::<Vec<_>>();
+  let hashes = strings
+    .iter()
+    .filter(|value| value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    .cloned()
+    .collect::<Vec<_>>();
+  if names.len() != hashes.len() {
+    return Err(InstanceError::InstallProfileParseError.into());
+  }
+  let mut libraries = names.into_iter().zip(hashes).collect::<Vec<_>>();
+  let properties = java_properties::read(archive.by_name("fmlversion.properties")?)?;
+  if let Some(hash) = properties.get("fmlbuild.deobfuscation.hash") {
+    let version = properties
+      .get("fmlbuild.mcversion")
+      .ok_or(InstanceError::InstallProfileParseError)?;
+    libraries.push((format!("deobfuscation_data_{version}.zip"), hash.clone()));
+  }
+
+  let base_url = get_download_api(SourceType::Official, ResourceType::ForgeFmlLibraries)?;
+  libraries
+    .into_iter()
+    .map(|(name, hash)| {
+      if !name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        || hash.len() != 40
+        || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+      {
+        return Err(InstanceError::InstallProfileParseError.into());
+      }
+      Ok(PTaskParam::Download(DownloadParam {
+        src: base_url.join(&name)?,
+        dest: root_dir.join("lib").join(name),
+        filename: None,
+        sha1: Some(hash),
+      }))
+    })
+    .collect()
+}
+
 #[derive(Serialize, Deserialize, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallProfileData {
@@ -505,4 +737,71 @@ pub struct LegacyInstallProfile {
 pub struct LegacyLibrariesValue {
   pub name: String,
   pub url: Option<String>,
+}
+
+#[cfg(test)]
+mod legacy_tests {
+  use super::*;
+
+  #[test]
+  fn legacy_coordinates_include_game_and_classifier() {
+    let loader = ModLoader {
+      version: "6.6.0.491".into(),
+      ..Default::default()
+    };
+    let coord = legacy_forge_coordinate("1.4.7", &loader, "universal");
+    let path = convert_library_name_to_path(&coord, None).unwrap();
+    assert_eq!(
+      path,
+      "net/minecraftforge/forge/1.4.7-6.6.0.491/forge-1.4.7-6.6.0.491-universal.zip"
+    );
+    assert_eq!(
+      forge_file_url("1.4.7", &loader, "universal", "zip")
+        .unwrap()
+        .path(),
+      format!("/{path}")
+    );
+  }
+
+  #[test]
+  fn archives_without_an_installer_use_their_own_launch_mode() {
+    use sha1::{Digest, Sha1};
+    for tweaker in [false, true] {
+      let root = std::env::temp_dir().join(format!("bgumcl-legacy-forge-{}", uuid::Uuid::new_v4()));
+      let mut instance = Instance::default();
+      instance.version = "1.6.1".into();
+      instance.mod_loader.version = "8.9.0.750".into();
+      let coord = legacy_forge_coordinate(&instance.version, &instance.mod_loader, "universal");
+      let dest = root.join(convert_library_name_to_path(&coord, None).unwrap());
+      fs::create_dir_all(dest.parent().unwrap()).unwrap();
+      let mut zip = zip::ZipWriter::new(File::create(&dest).unwrap());
+      let entry = if tweaker {
+        "cpw/mods/fml/common/launcher/FMLTweaker.class"
+      } else {
+        "forge.class"
+      };
+      zip
+        .start_file(entry, zip::write::SimpleFileOptions::default())
+        .unwrap();
+      drop(zip.finish().unwrap());
+      let hash = hex::encode(Sha1::digest(fs::read(&dest).unwrap()));
+      let mut client = McClientInfo {
+        minecraft_arguments: Some("--username user".into()),
+        ..Default::default()
+      };
+      client.patches.push(client.clone());
+      assert!(
+        prepare_legacy_forge(&instance, &root, &root, &mut client, "universal", "wrong").is_err()
+      );
+      let tasks =
+        prepare_legacy_forge(&instance, &root, &root, &mut client, "universal", &hash).unwrap();
+      fs::remove_dir_all(&root).unwrap();
+      assert_eq!(client.libraries[0].name, coord);
+      assert_eq!(tasks.len(), if tweaker { 5 } else { 0 });
+      assert_eq!(
+        client.minecraft_arguments.unwrap().contains("FMLTweaker"),
+        tweaker
+      );
+    }
+  }
 }

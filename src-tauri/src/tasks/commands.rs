@@ -51,7 +51,7 @@ pub async fn schedule_progressive_task_group(
   let task_group = if with_timestamp {
     // If with_timestamp is true, append a timestamp to the task group name
     // to ensure uniqueness and avoid conflicts.
-    let timestamp = chrono::Utc::now().timestamp_millis();
+    let timestamp = jiff::Timestamp::now().as_millisecond();
     format!("{task_group}@{timestamp}")
   } else {
     task_group.clone()

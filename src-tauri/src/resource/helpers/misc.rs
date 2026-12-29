@@ -50,6 +50,9 @@ pub fn get_download_api(source: SourceType, resource_type: ResourceType) -> BGUM
       ResourceType::ForgeInstall => Ok(Url::parse(
         "https://maven.minecraftforge.net/net/minecraftforge/forge/",
       )?),
+      ResourceType::ForgeFmlLibraries => {
+        Ok(Url::parse("https://hmcl.glavo.site/metadata/fmllibs/")?)
+      }
       ResourceType::ForgeMeta => Err(ResourceError::NoDownloadApi.into()), // https://github.com/HMCL-dev/HMCL/pull/3259/files
       ResourceType::Liteloader => Ok(Url::parse(
         "https://dl.liteloader.com/versions/versions.json",
@@ -102,6 +105,9 @@ pub fn get_download_api(source: SourceType, resource_type: ResourceType) -> BGUM
           ResourceType::ForgeInstall => Ok(Url::parse(
             "https://bmclapi2.bangbang93.com/forge/download/",
           )?),
+          ResourceType::ForgeFmlLibraries => {
+            get_download_api(SourceType::Official, ResourceType::ForgeFmlLibraries)
+          }
           ResourceType::ForgeMeta => Ok(Url::parse("https://bmclapi2.bangbang93.com/forge/")?),
           ResourceType::Liteloader => Ok(Url::parse(
             "https://bmclapi.bangbang93.com/maven/com/mumfrey/liteloader/versions.json",

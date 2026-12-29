@@ -61,9 +61,11 @@ use crate::instance::models::misc::{
 };
 use crate::instance::models::world::{WorldDetails, WorldInfo};
 use crate::launch::helpers::file_validator::{get_invalid_assets, get_invalid_library_files};
-use crate::launch::helpers::jre_selector::{get_minimum_java_version_by_game, select_java_runtime};
+use crate::launch::helpers::jre_selector::{
+  get_minimum_java_version_by_game, requires_java_8, select_java_runtime,
+};
 use crate::launch::models::LaunchError;
-use crate::launcher_config::helpers::java::build_mojang_java_download_params;
+use crate::launcher_config::helpers::java::{MojangJavaVersion, build_mojang_java_download_params};
 use crate::launcher_config::helpers::misc::get_global_game_config;
 use crate::launcher_config::models::{GameConfig, GameDirectory, LauncherConfig};
 use crate::resource::helpers::misc::get_source_priority_list;
@@ -1207,22 +1209,38 @@ pub async fn create_instance(
   let mut task_params = Vec::<PTaskParam>::new();
 
   // auto download recommended java if needed
-  let mut java_version_to_download: Option<String> = None;
-  if auto_download_java {
-    let client_java_version = version_info
-      .java_version
-      .as_ref()
-      .map_or(0i32, |version| version.major_version);
-
-    if let Err(err) = select_java_runtime(&app, None, &instance, client_java_version).await
-      && err.0 == LaunchError::NoSuitableJava.to_string()
-    {
-      let minimum_java_version = get_minimum_java_version_by_game(&app, &instance, false).await;
-      let minimum_java_version = minimum_java_version.to_string();
-      task_params.extend(build_mojang_java_download_params(&app, &minimum_java_version).await?);
-      java_version_to_download = Some(minimum_java_version);
+  let mut java_version_to_download = None;
+  let client_java_version = version_info
+    .java_version
+    .as_ref()
+    .map_or(0i32, |version| version.major_version);
+  let game_config = get_instance_game_config(&app, &instance);
+  let java_arch = match select_java_runtime(
+    &app,
+    Some(&game_config.game_java),
+    &instance,
+    client_java_version,
+  )
+  .await
+  {
+    Ok(java) => java.arch,
+    Err(err) => {
+      if auto_download_java && err.0 == LaunchError::NoSuitableJava.to_string() {
+        let minimum_java_version =
+          get_minimum_java_version_by_game(&app, &instance, client_java_version, false).await;
+        let request = if requires_java_8(&instance) {
+          MojangJavaVersion::Exact(8)
+        } else {
+          MojangJavaVersion::AtLeast(minimum_java_version)
+        };
+        let (version, java_tasks) = build_mojang_java_download_params(&app, request).await?;
+        task_params.extend(java_tasks);
+        java_version_to_download = Some(version);
+      }
+      // A newly downloaded runtime follows the launcher's platform.
+      tauri_plugin_os::arch().to_string()
     }
-  }
+  };
 
   // Download client (use task)
   let client_download_info = version_info
@@ -1251,13 +1269,27 @@ pub async fn create_instance(
     return Err(InstanceError::InstanceNotFoundByID.into());
   };
 
-  replace_native_libraries(&app, &mut version_info, &instance)
+  replace_native_libraries(&app, &mut version_info, &instance, &java_arch)
     .await
     .map_err(|_| InstanceError::ClientJsonParseError)?;
 
+  // Download the patched coordinates on first install, keeping the original
+  // vanilla patch intact for launches with a different JVM architecture.
+  crate::launch::helpers::security::freetype::apply_freetype_patches(
+    &mut version_info,
+    &tauri_plugin_os::type_().to_string(),
+    &java_arch,
+  )?;
   // We only download libraries if they are invalid (not already downloaded)
   task_params.extend(
-    get_invalid_library_files(priority_list[0], libraries_dir, &version_info, false).await?,
+    get_invalid_library_files(
+      priority_list[0],
+      libraries_dir,
+      &version_info,
+      &java_arch,
+      false,
+    )
+    .await?,
   );
 
   // We only download assets if they are invalid (not already downloaded)
@@ -1417,7 +1449,11 @@ pub async fn finish_mod_loader_install(app: AppHandle, instance_id: String) -> B
       };
 
       let install_profile_dir = instance.version_path.join("install_profile.json");
-      if install_profile_dir.exists() {
+      if install_profile_dir.exists()
+        && !client_info
+          .downloads
+          .contains_key(crate::instance::helpers::loader::forge::LEGACY_ARCHIVE)
+      {
         let install_profile = load_json_async::<InstallProfile>(&install_profile_dir).await?;
         execute_processors(&app, &instance, &client_info, &install_profile).await?;
       }
@@ -1842,7 +1878,7 @@ fn finalize_wanda_archive(
   for index in 0..archive.len() {
     let entry = archive.by_index(index)?;
     let is_mrpack = !entry.is_dir()
-      && Path::new(entry.name())
+      && Path::new(entry.name()?.as_ref())
         .extension()
         .and_then(|extension| extension.to_str())
         .map(|extension| extension.eq_ignore_ascii_case("mrpack"))

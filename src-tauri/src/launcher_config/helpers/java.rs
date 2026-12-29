@@ -11,7 +11,7 @@ use tauri_plugin_http::reqwest;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 
-use crate::launcher_config::models::{JavaInfo, LauncherConfig};
+use crate::launcher_config::models::{JavaInfo, LauncherConfig, LauncherConfigError};
 use crate::resource::helpers::misc::{get_download_api, get_source_priority_list};
 use crate::resource::models::ResourceType;
 use crate::tasks::{PTaskParam, download::DownloadParam};
@@ -26,28 +26,35 @@ pub async fn refresh_and_update_javas(app: &AppHandle) {
 
   // add user-added paths from config state.
   let config_binding = app.state::<Mutex<LauncherConfig>>();
-  let mut config_state = config_binding.lock().unwrap();
-  let extra_java_paths = config_state.extra_java_paths.clone();
+  let extra_java_paths = config_binding.lock().unwrap().extra_java_paths.clone();
   java_paths.extend(extra_java_paths.clone());
 
   let mut seen_paths: HashMap<String, JavaInfo> = HashMap::new();
 
   for java_exec_path in java_paths {
+    if !Path::new(&java_exec_path).is_file() {
+      continue;
+    }
     // ensure execute permissions (for Linux and macOS)
     let _ = manage_permissions_unix(&java_exec_path, 0o111, PermissionOperation::Upgrade);
 
-    // get java version and vendor (prioritize release file, fallback to command)
-    let (mut vendor, mut version) = get_java_info_from_release_file(&java_exec_path);
-    if vendor.is_none() || version.is_none() {
-      let (cmd_vendor, cmd_version) = get_java_info_from_command(&java_exec_path);
+    // Get Java metadata from the release file, falling back to the JVM properties.
+    let (mut vendor, mut version, mut arch) = get_java_info_from_release_file(&java_exec_path);
+    if vendor.is_none() || version.is_none() || arch.is_none() {
+      let (cmd_vendor, cmd_version, cmd_arch) = get_java_info_from_command(&java_exec_path);
       vendor = vendor.or(cmd_vendor);
       version = version.or(cmd_version);
+      arch = arch.or(cmd_arch);
     }
     let full_version = match version {
       Some(v) => v,
       None => continue, // if no version, skip as invalid
     };
     let vendor = vendor.unwrap_or_else(|| "Unknown Vendor".to_string());
+    let arch = match arch {
+      Some(arch) => normalize_java_arch(&arch).to_string(),
+      None => continue,
+    };
 
     let java_path_buf = PathBuf::from(&java_exec_path);
     let java_bin_path = java_path_buf
@@ -60,6 +67,9 @@ pub async fn refresh_and_update_javas(app: &AppHandle) {
     let is_jdk = java_bin_path.join("javac").exists();
 
     let (major_version, is_lts) = parse_java_major_version(&full_version);
+    if major_version <= 0 {
+      continue;
+    }
     let is_user_added = extra_java_paths.contains(&java_exec_path);
 
     let java_info = JavaInfo {
@@ -68,6 +78,7 @@ pub async fn refresh_and_update_javas(app: &AppHandle) {
       is_lts,
       exec_path: java_exec_path.clone(),
       vendor,
+      arch,
       is_user_added,
     };
 
@@ -82,6 +93,7 @@ pub async fn refresh_and_update_javas(app: &AppHandle) {
   });
 
   // check selected java in global game config, if not exist, remove it.
+  let mut config_state = config_binding.lock().unwrap();
   let current_selected_java = &config_state.global_game_config.game_java.exec_path;
   let is_valid_java = java_list
     .iter()
@@ -98,6 +110,11 @@ pub async fn refresh_and_update_javas(app: &AppHandle) {
 pub fn get_java_paths(app: &AppHandle) -> Vec<String> {
   let mut paths = HashSet::new();
 
+  if let Some(home) = std::env::var_os("JAVA_HOME")
+    && let Ok(path) = resolve_java_home(home.into())
+  {
+    paths.insert(path);
+  }
   // List java paths from System PATH variable
   #[cfg(target_os = "windows")]
   let command_output = Command::new("where")
@@ -311,11 +328,11 @@ fn scan_java_paths_in_bgumcl_data_directory(app: &AppHandle) -> Vec<String> {
   }
   #[cfg(target_os = "macos")]
   {
-    if let Ok(rt) = app.path().app_data_dir().map(|p| p.join("runtime")) {
-      for v in [8, 11, 17, 21, 25] {
-        java_paths.extend(search_java_homes_in_mac_java_virtual_machines(
-          rt.join(format!("java-{v}")),
-        ));
+    if let Ok(rt) = app.path().app_data_dir().map(|p| p.join("runtime"))
+      && let Ok(entries) = fs::read_dir(rt)
+    {
+      for entry in entries.flatten() {
+        java_paths.extend(search_java_homes_in_mac_java_virtual_machines(entry.path()));
       }
     }
   }
@@ -379,25 +396,38 @@ fn scan_java_paths_in_windows_registry() -> Vec<String> {
     .collect()
 }
 
-pub fn get_java_info_from_release_file(java_path: &str) -> (Option<String>, Option<String>) {
+pub fn normalize_java_arch(arch: &str) -> &str {
+  match arch {
+    "amd64" | "x86_64" => "x86_64",
+    "x86" | "i386" | "i486" | "i586" | "i686" => "x86",
+    "arm64" | "aarch64" => "aarch64",
+    "arm" | "arm32" | "armv7" | "armv7l" => "arm",
+    _ => arch,
+  }
+}
+
+pub fn get_java_info_from_release_file(
+  java_path: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
   // Typically, executable files are located in .../Home/bin/java, release file and bin folder are at the same level.
   let java_path_buf = PathBuf::from(java_path);
   let java_home = match java_path_buf.parent().and_then(|p| p.parent()) {
     Some(p) => p,
-    None => return (None, None),
+    None => return (None, None, None),
   };
   let release_file = java_home.join("release");
 
   if !release_file.exists() {
-    return (None, None);
+    return (None, None, None);
   }
   let content = match fs::read_to_string(release_file) {
     Ok(c) => c,
-    Err(_) => return (None, None),
+    Err(_) => return (None, None, None),
   };
 
   let mut vendor = None;
   let mut full_version = None;
+  let mut arch = None;
 
   // Try to parse info from release file
   for line in content.lines() {
@@ -409,13 +439,17 @@ pub fn get_java_info_from_release_file(java_path: &str) -> (Option<String>, Opti
       && let Some(val) = line.split('=').nth(1)
     {
       vendor = Some(val.trim().trim_matches('"').to_string());
+    } else if let Some(val) = line.strip_prefix("OS_ARCH=") {
+      arch = Some(val.trim().trim_matches('"').to_string());
     }
   }
 
-  (vendor, full_version)
+  (vendor, full_version, arch)
 }
 
-pub fn get_java_info_from_command(java_path: &str) -> (Option<String>, Option<String>) {
+pub fn get_java_info_from_command(
+  java_path: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
   // use "java -version -XshowSettings:properties" command to get info
   #[cfg(target_os = "windows")]
   let output = Command::new(java_path)
@@ -429,7 +463,7 @@ pub fn get_java_info_from_command(java_path: &str) -> (Option<String>, Option<St
 
   let output = match output {
     Ok(o) if o.status.success() => o,
-    _ => return (None, None),
+    _ => return (None, None, None),
   };
 
   let mut output_str = String::new();
@@ -438,6 +472,7 @@ pub fn get_java_info_from_command(java_path: &str) -> (Option<String>, Option<St
 
   let mut vendor = None;
   let mut full_version = None;
+  let mut arch = None;
 
   for line in output_str.lines() {
     let trimmed = line.trim();
@@ -451,77 +486,150 @@ pub fn get_java_info_from_command(java_path: &str) -> (Option<String>, Option<St
     {
       full_version = Some(val.trim().trim_matches('"').to_string());
     }
+    if let Some(val) = trimmed.strip_prefix("os.arch = ") {
+      arch = Some(val.trim().to_string());
+    }
   }
 
-  (vendor, full_version)
+  (vendor, full_version, arch)
 }
 
 pub fn parse_java_major_version(full_version: &str) -> (i32, bool) {
-  let major_version = if full_version.starts_with("1.") {
-    // Java 1.x (e.g., 1.8 -> 8, 1.7 -> 7)
-    full_version
-      .split('.')
-      .nth(1)
-      .unwrap_or("0")
-      .parse::<i32>()
-      .unwrap_or(0)
-  } else {
-    // Java 9+
-    full_version
-      .split('.')
-      .next()
-      .unwrap_or("0")
-      .parse::<i32>()
-      .unwrap_or(0)
-  };
-
+  let version = full_version.trim();
+  let major_version = version
+    .strip_prefix("1.")
+    .unwrap_or(version)
+    .split(|c: char| !c.is_ascii_digit())
+    .next()
+    .and_then(|major| major.parse().ok())
+    .unwrap_or(0);
   let is_lts = [8, 11, 17, 21, 25].contains(&major_version);
   (major_version, is_lts)
 }
 
-pub async fn build_mojang_java_download_params(
-  app: &AppHandle,
-  version: &str,
-) -> BGUMCLResult<Vec<PTaskParam>> {
-  let config = app.state::<Mutex<LauncherConfig>>().lock()?.clone();
-  let client = app.state::<reqwest::Client>();
+const MOJANG_JAVA_RUNTIMES: &[(i32, &str)] = &[
+  (8, "jre-legacy"),
+  (16, "java-runtime-alpha"),
+  (17, "java-runtime-gamma"),
+  (21, "java-runtime-delta"),
+  (25, "java-runtime-epsilon"),
+];
 
-  let platform = match (&*config.basic_info.os_type, &*config.basic_info.arch) {
+#[derive(Debug, Clone, Copy)]
+pub enum MojangJavaVersion {
+  Exact(i32),
+  AtLeast(i32),
+}
+
+fn mojang_java_platform(os: &str, arch: &str) -> Option<&'static str> {
+  Some(match (os, normalize_java_arch(arch)) {
     ("windows", "aarch64") => "windows-arm64",
     ("windows", "x86_64") => "windows-x64",
-    ("windows", _) => "windows-x86",
+    ("windows", "x86") => "windows-x86",
     ("macos", "aarch64") => "mac-os-arm64",
-    ("macos", _) => "mac-os",
+    ("macos", "x86_64") => "mac-os",
     ("linux", "x86_64") => "linux",
-    _ => "linux-i386",
-  };
-  let runtime_type = match version {
-    "8" => "jre-legacy",
-    "21" => "java-runtime-delta",
-    "25" => "java-runtime-epsilon",
-    _ => "java-runtime-gamma",
-  };
+    ("linux", "x86") => "linux-i386",
+    _ => return None,
+  })
+}
 
-  let priority_list = get_source_priority_list(&config);
-  let mut json: Option<Value> = None;
+fn mojang_java_manifest_url<'a>(
+  manifest: &'a Value,
+  platform: &str,
+  runtime: &str,
+) -> Option<&'a str> {
+  manifest[platform][runtime]
+    .as_array()?
+    .first()?
+    .get("manifest")?
+    .get("url")?
+    .as_str()
+    .filter(|url| !url.is_empty())
+}
 
-  for source_type in priority_list.iter() {
-    if let Ok(api_url) = get_download_api(*source_type, ResourceType::MojangJava)
+fn select_mojang_java_runtime<'a>(
+  manifest: &'a Value,
+  platform: &str,
+  request: MojangJavaVersion,
+) -> Option<(i32, &'a str)> {
+  MOJANG_JAVA_RUNTIMES
+    .iter()
+    .filter(|&&(version, _)| match request {
+      MojangJavaVersion::Exact(required) => version == required,
+      MojangJavaVersion::AtLeast(minimum) => version >= minimum,
+    })
+    .filter_map(|&(version, runtime)| {
+      mojang_java_manifest_url(manifest, platform, runtime).map(|url| (version, url))
+    })
+    .min_by_key(|(version, _)| *version)
+}
+
+async fn fetch_mojang_java_manifest(
+  app: &AppHandle,
+  config: &LauncherConfig,
+) -> BGUMCLResult<Value> {
+  let client = app.state::<reqwest::Client>();
+
+  for source_type in get_source_priority_list(config) {
+    if let Ok(api_url) = get_download_api(source_type, ResourceType::MojangJava)
       && let Ok(response) = client.get(api_url).send().await
+      && let Ok(response) = response.error_for_status()
       && let Ok(parsed_json) = response.json::<Value>().await
+      && parsed_json.is_object()
     {
-      json = Some(parsed_json);
-      break;
+      return Ok(parsed_json);
     }
   }
 
-  let json =
-    json.ok_or_else(|| BGUMCLError("Failed to fetch Mojang Java runtime manifest".into()))?;
-  let manifest_url = json[platform][runtime_type][0]["manifest"]["url"]
-    .as_str()
-    .ok_or_else(|| BGUMCLError("Failed to parse manifest URL".into()))?;
+  Err(LauncherConfigError::FetchError.into())
+}
 
-  let manifest: Value = client.get(manifest_url).send().await?.json().await?;
+pub async fn get_mojang_java_versions(app: &AppHandle) -> BGUMCLResult<Vec<String>> {
+  let config = app.state::<Mutex<LauncherConfig>>().lock()?.clone();
+  let Some(platform) = mojang_java_platform(&config.basic_info.os_type, &config.basic_info.arch)
+  else {
+    return Ok(Vec::new());
+  };
+  let manifest = fetch_mojang_java_manifest(app, &config).await?;
+  Ok(
+    MOJANG_JAVA_RUNTIMES
+      .iter()
+      .filter(|(_, runtime)| mojang_java_manifest_url(&manifest, platform, runtime).is_some())
+      .map(|(version, _)| version.to_string())
+      .collect(),
+  )
+}
+
+pub async fn build_mojang_java_download_params(
+  app: &AppHandle,
+  request: MojangJavaVersion,
+) -> BGUMCLResult<(i32, Vec<PTaskParam>)> {
+  let config = app.state::<Mutex<LauncherConfig>>().lock()?.clone();
+  let client = app.state::<reqwest::Client>();
+  let Some(platform) = mojang_java_platform(&config.basic_info.os_type, &config.basic_info.arch)
+  else {
+    log::warn!(
+      "Mojang Java {request:?} is unavailable for {}/{}",
+      config.basic_info.os_type,
+      config.basic_info.arch
+    );
+    return Err(LauncherConfigError::MojangJavaUnavailable.into());
+  };
+  let json = fetch_mojang_java_manifest(app, &config).await?;
+  let (version, manifest_url) =
+    select_mojang_java_runtime(&json, platform, request).ok_or_else(|| {
+      log::warn!("Mojang Java {request:?} is unavailable for {platform}");
+      LauncherConfigError::MojangJavaUnavailable
+    })?;
+
+  let manifest: Value = client
+    .get(manifest_url)
+    .send()
+    .await?
+    .error_for_status()?
+    .json()
+    .await?;
   let runtime_dir = app.path().resolve(
     format!("runtime/java-{}", version),
     tauri::path::BaseDirectory::AppData,
@@ -531,18 +639,67 @@ pub async fn build_mojang_java_download_params(
     .as_object()
     .ok_or_else(|| BGUMCLError("Invalid files data".into()))?
     .iter()
-    .filter_map(|(path, info)| {
-      let raw = info["downloads"]["raw"].as_object()?;
-      let (url, sha1) = (raw["url"].as_str()?, raw["sha1"].as_str()?);
-
-      Some(PTaskParam::Download(DownloadParam {
-        src: url.parse().ok()?,
+    .filter(|(_, info)| info["type"] == "file")
+    .map(|(path, info)| -> BGUMCLResult<PTaskParam> {
+      if path.is_empty()
+        || path.contains([':', '\\'])
+        || path.split('/').any(|p| matches!(p, "" | "." | ".."))
+      {
+        return Err(LauncherConfigError::FetchError.into());
+      }
+      let raw = &info["downloads"]["raw"];
+      let src = raw["url"]
+        .as_str()
+        .ok_or(LauncherConfigError::FetchError)?
+        .parse::<url::Url>()?;
+      let sha1 = raw["sha1"]
+        .as_str()
+        .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or(LauncherConfigError::FetchError)?;
+      Ok(PTaskParam::Download(DownloadParam {
+        src,
         dest: runtime_dir.join(path),
         filename: None,
         sha1: Some(sha1.into()),
       }))
     })
-    .collect();
+    .collect::<BGUMCLResult<_>>()?;
+  if download_params.is_empty() {
+    return Err(LauncherConfigError::FetchError.into());
+  }
+  Ok((version, download_params))
+}
 
-  Ok(download_params)
+#[cfg(test)]
+mod tests {
+  use super::*;
+  #[test]
+  fn java_versions_and_arch_aliases() {
+    assert_eq!(parse_java_major_version("1.8.0_442"), (8, true));
+    assert_eq!(parse_java_major_version("25-ea+4"), (25, true));
+    assert_eq!(
+      mojang_java_platform("windows", "amd64"),
+      Some("windows-x64")
+    );
+    assert_eq!(mojang_java_platform("windows", "i686"), Some("windows-x86"));
+    assert_eq!(
+      mojang_java_platform("windows", "arm64"),
+      Some("windows-arm64")
+    );
+    assert_eq!(mojang_java_platform("linux", "arm64"), None);
+  }
+
+  #[test]
+  fn manual_download_never_substitutes_another_runtime() {
+    let manifest = serde_json::json!({"windows-x64":{
+      "java-runtime-alpha":[],
+      "java-runtime-gamma":[{"manifest":{"url":"java17"}}],
+      "java-runtime-delta":[{"manifest":{"url":"java21"}}]
+    }});
+    let select = |request| select_mojang_java_runtime(&manifest, "windows-x64", request);
+    assert_eq!(select(MojangJavaVersion::Exact(16)), None);
+    assert_eq!(select(MojangJavaVersion::AtLeast(16)), Some((17, "java17")));
+    assert_eq!(select(MojangJavaVersion::Exact(21)), Some((21, "java21")));
+    assert_eq!(select(MojangJavaVersion::AtLeast(25)), None);
+  }
 }

@@ -2,6 +2,17 @@
 
 BGUMCL follows [Semantic Versioning 2.0.0](http://semver.org/).
 
+## 1.4.13
+
+`2026-12-29`
+
+- 为 LWJGL 3.4.1 和 3.4.3 应用 Mojang 发布的 FreeType 补丁。即使关闭常规文件校验，启动前仍会校验补丁并提示补下载。支持 Windows 和 macOS 的 x64、ARM64 以及 Linux x64，Windows x86 仅支持 3.4.1。
+- 修复没有安装器的旧版 Forge 安装失败，支持客户端和通用 ZIP 包，识别并补齐旧版 FML 运行库。
+- 改进 Java 检测和自动选择，按平台列出可下载的 Mojang Java 版本。按实际选择的 Java 架构匹配原生库，分开存放不同架构的解压文件。
+- 修复 Minecraft 1.21 的 NeoForge 版本列表为空，以及 Fabric、Quilt 不支持的游戏版本被误报为网络错误的问题。
+- 内置 Minecraft 版本列表更新至 26.4.1。
+- 更新 Rust 依赖，涵盖 ZIP 处理、网络连接、账户验证、服务器状态查询和 MCP 通信。
+
 ## 1.4.12
 
 `2026-12-29`

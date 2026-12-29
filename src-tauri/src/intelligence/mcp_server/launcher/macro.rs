@@ -195,7 +195,7 @@ macro_rules! mcp_tool {
         $crate::intelligence::mcp_server::launcher::McpContext,
       >| {
         use futures::FutureExt;
-        $handler(context).boxed()
+        $handler(context).map(|result| result.map(Into::into)).boxed()
       },
     )
   }};
@@ -232,8 +232,8 @@ macro_rules! mcp_tool {
             .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
 
           Ok(rmcp::model::CallToolResult::success(vec![
-            rmcp::model::Content::text(format!("Opened deeplink: {deeplink}")),
-          ]))
+            rmcp::model::ContentBlock::text(format!("Opened deeplink: {deeplink}")),
+          ]).into())
         }
         .boxed()
       },
@@ -263,8 +263,8 @@ macro_rules! mcp_tool {
             .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
 
           Ok(rmcp::model::CallToolResult::success(vec![
-            rmcp::model::Content::text(format!("Opened deeplink: {deeplink}")),
-          ]))
+            rmcp::model::ContentBlock::text(format!("Opened deeplink: {deeplink}")),
+          ]).into())
         }
         .boxed()
       },

@@ -14,12 +14,16 @@ use crate::account::helpers::authlib_injector::jar::get_jar_path as get_authlib_
 use crate::account::models::{AccountError, PlayerType};
 use crate::instance::helpers::client_json::FeaturesInfo;
 use crate::instance::helpers::game_version::compare_game_versions;
-use crate::instance::helpers::misc::get_instance_subdir_paths;
+use crate::instance::helpers::misc::{
+  get_instance_native_libraries_dir, get_instance_subdir_paths,
+};
 use crate::instance::models::misc::{InstanceError, InstanceSubdirType};
 use crate::launch::helpers::file_validator::get_nonnative_library_paths;
 use crate::launch::helpers::misc::{get_separator, replace_arguments};
+use crate::launch::helpers::security::freetype::prepare_freetype_security_libraries;
 use crate::launch::models::{LaunchError, LaunchingState};
 use crate::launcher_config::models::*;
+use crate::resource::models::SourceType;
 use crate::utils::fs::get_app_resource_filepath;
 use crate::utils::sys_info::get_memory_info;
 
@@ -120,7 +124,7 @@ pub async fn generate_launch_command(
     selected_java,
     selected_instance,
     game_config,
-    client_info,
+    mut client_info,
     auth_server_meta,
     ..
   } = launching;
@@ -154,21 +158,34 @@ pub async fn generate_launch_command(
       &InstanceSubdirType::Root,
       &InstanceSubdirType::Assets,
       &InstanceSubdirType::Libraries,
-      &InstanceSubdirType::NativeLibraries,
     ],
   )
   .ok_or(InstanceError::InstanceNotFoundByID)?;
 
-  let [root_dir, assets_dir, libraries_dir, natives_dir] = related_dirs.as_slice() else {
+  let [root_dir, assets_dir, libraries_dir] = related_dirs.as_slice() else {
     return Err(InstanceError::InstanceNotFoundByID.into());
   };
 
-  let mut class_paths: Vec<String> = get_nonnative_library_paths(&client_info, libraries_dir)?
-    .into_iter()
-    .collect::<HashSet<_>>()
-    .into_iter()
-    .map(|p| p.to_string_lossy().to_string())
-    .collect();
+  let natives_dir = get_instance_native_libraries_dir(&selected_instance, &selected_java.arch);
+  if !prepare_freetype_security_libraries(
+    &mut client_info,
+    libraries_dir,
+    SourceType::Official,
+    &selected_java.arch,
+  )
+  .await?
+  .is_empty()
+  {
+    return Err(LaunchError::GameFilesIncomplete.into());
+  }
+
+  let mut class_paths: Vec<String> =
+    get_nonnative_library_paths(&client_info, libraries_dir, &selected_java.arch)?
+      .into_iter()
+      .collect::<HashSet<_>>()
+      .into_iter()
+      .map(|p| p.to_string_lossy().to_string())
+      .collect();
   class_paths.push(client_jar_path.clone());
 
   let quickplay_server_url = match quick_play_multiplayer {
@@ -308,7 +325,9 @@ pub async fn generate_launch_command(
     &game_config.advanced.graphics.api,
     &game_config.advanced.graphics.renderer,
   ) {
-    if let Some(mesa_loader_path) = get_windows_mesa_loader_path(app, libraries_dir)? {
+    if let Some(mesa_loader_path) =
+      get_windows_mesa_loader_path(app, libraries_dir, &selected_java.arch)?
+    {
       cmd.push(format!(
         "-javaagent:{}={}",
         mesa_loader_path.to_string_lossy(),
@@ -344,6 +363,19 @@ pub async fn generate_launch_command(
 
     cmd.push("-Dfml.ignoreInvalidMinecraftCertificates=true".to_string());
     cmd.push("-Dfml.ignorePatchDiscrepancies=true".to_string());
+  }
+
+  // Pre-installer FML ignores --gameDir when rebuilding its class loader.
+  if client_info.patches.iter().any(|patch| {
+    matches!(patch.id.as_str(), "forge" | "legacyforge")
+      && patch.libraries.iter().any(|library| {
+        library.name.starts_with("net.minecraftforge:forge:") && library.name.ends_with("@zip")
+      })
+  }) {
+    cmd.push(format!(
+      "-Dminecraft.applet.TargetDirectory={}",
+      root_dir.to_string_lossy()
+    ));
   }
 
   // TODO: lwjgl non-ASCII path fix (HMCL DefaultLauncher.java#L236)
@@ -434,7 +466,7 @@ pub async fn generate_launch_command(
 
   if let Some(client_args) = &client_info.arguments {
     // specified jvm params
-    let mut client_jvm_args = client_args.to_jvm_arguments(&launch_feature)?;
+    let mut client_jvm_args = client_args.to_jvm_arguments(&launch_feature, &selected_java.arch)?;
     if let Some(classpath_pos) = client_jvm_args.iter().position(|s| s == "-cp") {
       // remove -cp and "${classpath}" and move them to the env to make command shorter
       client_jvm_args.remove(classpath_pos);
@@ -476,7 +508,7 @@ pub async fn generate_launch_command(
   );
 
   if let Some(client_args) = &client_info.arguments {
-    let client_game_args = client_args.to_game_arguments(&launch_feature)?;
+    let client_game_args = client_args.to_game_arguments(&launch_feature, &selected_java.arch)?;
     cmd.extend(replace_arguments(client_game_args, &game_map));
   } else if let Some(client_args_str) = client_info.minecraft_arguments {
     let client_game_args = client_args_str.split(' ').map(|s| s.to_string()).collect();

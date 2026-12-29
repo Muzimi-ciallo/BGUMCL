@@ -534,7 +534,8 @@
     },
     "warning": {
       "mojang": "Le runtime Java distribué par Mojang sera installé par BGUMCL dans un répertoire spécifique.",
-      "oracle": "Le téléchargement à partir de la source Oracle peut nécessiter une connexion."
+      "oracle": "Le téléchargement à partir de la source Oracle peut nécessiter une connexion.",
+      "mojangUnavailable": "Mojang ne propose pas de runtime Java pour la plateforme actuelle. Choisissez un autre fournisseur."
     }
   },
   "DownloadModpackModal": {
@@ -1644,6 +1645,9 @@
     },
     "modpackUpdate": {
       "title": "Modpack Update",
+      "editVersion": "Modifier la version",
+      "versionPlaceholder": "Version du modpack",
+      "versionSaved": "Version du modpack enregistrée",
       "current": "Current version: {{version}}",
       "latest": "Latest version: {{version}}",
       "unknown": "Unknown",
@@ -2398,9 +2402,21 @@
           }
         }
       },
+      "fetchMojangJavaVersions": {
+        "error": {
+          "title": "Échec de la récupération des versions Java Mojang disponibles",
+          "description": {
+            "FETCH_ERROR": "Impossible de récupérer la liste des runtimes Java Mojang. Vérifiez votre connexion réseau."
+          }
+        }
+      },
       "downloadMojangJava": {
         "error": {
-          "title": "Échec du téléchargement du runtime Java Mojang."
+          "title": "Échec du téléchargement du runtime Java Mojang.",
+          "description": {
+            "FETCH_ERROR": "Impossible de récupérer la liste des runtimes Java Mojang. Vérifiez votre connexion réseau.",
+            "MOJANG_JAVA_UNAVAILABLE": "Mojang ne propose pas cette version de Java pour la plateforme actuelle. Choisissez un autre fournisseur ou ajoutez Java manuellement."
+          }
         }
       },
       "checkGameDirectory": {
@@ -2822,7 +2838,8 @@
             "FILE_CREATION_FAILED": "Échec de la création du fichier cible",
             "NETWORK_ERROR": "Erreur réseau",
             "CLIENT_JSON_PARSE_ERROR": "Erreur d'analyse des informations de version de l'instance",
-            "ASSET_INDEX_PARSE_ERROR": "Erreur d'analyse du fichier d'index des ressources"
+            "ASSET_INDEX_PARSE_ERROR": "Erreur d'analyse du fichier d'index des ressources",
+            "CURSE_FORGE_FILE_MANIFEST_PARSE_ERROR": "Les métadonnées du fichier CurseForge restent invalides après essai de toutes les sources de secours"
           }
         }
       },

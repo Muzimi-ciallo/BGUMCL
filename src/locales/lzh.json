@@ -534,7 +534,8 @@
     },
     "warning": {
       "mojang": "Mojang 所布之爪哇行時，將由 BGUMCL 置於特定夾。",
-      "oracle": "自 Oracle 源引之，或須登入。"
+      "oracle": "自 Oracle 源引之，或須登入。",
+      "mojangUnavailable": "Mojang 未備此平臺之爪哇行時，請另擇發行方。"
     }
   },
   "DownloadModpackModal": {
@@ -1644,6 +1645,9 @@
     },
     "modpackUpdate": {
       "title": "整合包更新",
+      "editVersion": "改版號",
+      "versionPlaceholder": "模組包版號",
+      "versionSaved": "模組包版號已存",
       "current": "目前版本：{{version}}",
       "latest": "最新版本：{{version}}",
       "unknown": "未知",
@@ -2398,9 +2402,21 @@
           }
         }
       },
+      "fetchMojangJavaVersions": {
+        "error": {
+          "title": "Mojang 爪哇可用諸版取得未成",
+          "description": {
+            "FETCH_ERROR": "Mojang 爪哇行時之目未得，請察網路。"
+          }
+        }
+      },
       "downloadMojangJava": {
         "error": {
-          "title": "Mojang 爪哇行時引之未成"
+          "title": "Mojang 爪哇行時引之未成",
+          "description": {
+            "FETCH_ERROR": "Mojang 爪哇行時之目未得，請察網路。",
+            "MOJANG_JAVA_UNAVAILABLE": "Mojang 未備此平臺之爪哇此版，請另擇發行方，或手動添之。"
+          }
         }
       },
       "checkGameDirectory": {
@@ -2822,7 +2838,8 @@
             "FILE_CREATION_FAILED": "目標案建立未成",
             "NETWORK_ERROR": "網路謬",
             "CLIENT_JSON_PARSE_ERROR": "例版資訊解析謬",
-            "ASSET_INDEX_PARSE_ERROR": "資源索引案解析謬"
+            "ASSET_INDEX_PARSE_ERROR": "資源索引案解析謬",
+            "CURSE_FORGE_FILE_MANIFEST_PARSE_ERROR": "CurseForge 檔訊有誤，已遍試諸備源"
           }
         }
       },

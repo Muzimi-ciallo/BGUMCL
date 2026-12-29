@@ -534,7 +534,8 @@
     },
     "warning": {
       "mojang": "El tiempo de ejecución de Java de Mojang será instalado por BGUMCL en un directorio específico.",
-      "oracle": "Descargar desde Oracle puede requerir inicio de sesión."
+      "oracle": "Descargar desde Oracle puede requerir inicio de sesión.",
+      "mojangUnavailable": "Mojang no ofrece un entorno Java para la plataforma actual. Elige otro proveedor."
     }
   },
   "DownloadModpackModal": {
@@ -1644,6 +1645,9 @@
     },
     "modpackUpdate": {
       "title": "Modpack Update",
+      "editVersion": "Editar versión",
+      "versionPlaceholder": "Versión del modpack",
+      "versionSaved": "Versión del modpack guardada",
       "current": "Current version: {{version}}",
       "latest": "Latest version: {{version}}",
       "unknown": "Unknown",
@@ -2398,9 +2402,21 @@
           }
         }
       },
+      "fetchMojangJavaVersions": {
+        "error": {
+          "title": "Error al obtener las versiones disponibles de Mojang Java",
+          "description": {
+            "FETCH_ERROR": "No se pudo obtener la lista de entornos Java de Mojang. Comprueba la conexión de red."
+          }
+        }
+      },
       "downloadMojangJava": {
         "error": {
-          "title": "Error al descargar el entorno de ejecución de Mojang Java"
+          "title": "Error al descargar el entorno de ejecución de Mojang Java",
+          "description": {
+            "FETCH_ERROR": "No se pudo obtener la lista de entornos Java de Mojang. Comprueba la conexión de red.",
+            "MOJANG_JAVA_UNAVAILABLE": "Mojang no ofrece esta versión de Java para la plataforma actual. Elige otro proveedor o añade Java manualmente."
+          }
         }
       },
       "checkGameDirectory": {
@@ -2822,7 +2838,8 @@
             "FILE_CREATION_FAILED": "Error al crear el archivo de destino",
             "NETWORK_ERROR": "Error al conectar con el servidor",
             "CLIENT_JSON_PARSE_ERROR": "Error al analizar la información de versión de la instancia",
-            "ASSET_INDEX_PARSE_ERROR": "Error al analizar el índice de recursos"
+            "ASSET_INDEX_PARSE_ERROR": "Error al analizar el índice de recursos",
+            "CURSE_FORGE_FILE_MANIFEST_PARSE_ERROR": "Los metadatos de CurseForge siguen dañados tras probar todas las fuentes alternativas"
           }
         }
       },

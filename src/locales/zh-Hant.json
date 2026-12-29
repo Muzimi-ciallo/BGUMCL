@@ -534,7 +534,8 @@
     },
     "warning": {
       "mojang": "由 Mojang 分發的 Java 執行時將由 BGUMCL 安裝到特定目錄",
-      "oracle": "從 Oracle 源下載可能需要登入"
+      "oracle": "從 Oracle 源下載可能需要登入",
+      "mojangUnavailable": "Mojang 未提供適用於目前平台的 Java 執行時，請選擇其他發行方。"
     }
   },
   "DownloadModpackModal": {
@@ -1644,6 +1645,9 @@
     },
     "modpackUpdate": {
       "title": "整合包更新",
+      "editVersion": "修改版本號",
+      "versionPlaceholder": "整合包版本號",
+      "versionSaved": "整合包版本號已儲存",
       "current": "目前版本：{{version}}",
       "latest": "最新版本：{{version}}",
       "unknown": "未知",
@@ -2398,9 +2402,21 @@
           }
         }
       },
+      "fetchMojangJavaVersions": {
+        "error": {
+          "title": "取得可用的 Mojang Java 版本失敗",
+          "description": {
+            "FETCH_ERROR": "無法取得 Mojang Java 執行時清單，請檢查網路連線。"
+          }
+        }
+      },
       "downloadMojangJava": {
         "error": {
-          "title": "Mojang Java 執行時下載失敗"
+          "title": "Mojang Java 執行時下載失敗",
+          "description": {
+            "FETCH_ERROR": "無法取得 Mojang Java 執行時清單，請檢查網路連線。",
+            "MOJANG_JAVA_UNAVAILABLE": "Mojang 未提供適用於目前平台的此 Java 版本，請選擇其他發行方或手動新增 Java。"
+          }
         }
       },
       "checkGameDirectory": {
@@ -2822,7 +2838,8 @@
             "FILE_CREATION_FAILED": "目標檔案建立失敗",
             "NETWORK_ERROR": "網路錯誤",
             "CLIENT_JSON_PARSE_ERROR": "實例版本資訊解析錯誤",
-            "ASSET_INDEX_PARSE_ERROR": "資源索引檔案解析錯誤"
+            "ASSET_INDEX_PARSE_ERROR": "資源索引檔案解析錯誤",
+            "CURSE_FORGE_FILE_MANIFEST_PARSE_ERROR": "CurseForge 檔案資訊回應損毀，已重試所有備用來源"
           }
         }
       },
