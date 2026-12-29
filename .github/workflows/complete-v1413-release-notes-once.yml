@@ -1,0 +1,31 @@
+{
+  "name": "Complete BGUMCL v1.4.13 release notes only",
+  "on": {
+    "push": {
+      "branches": [
+        "fix/release-notes-v1.4.13"
+      ]
+    }
+  },
+  "permissions": {},
+  "jobs": {
+    "edit": {
+      "if": "github.repository == 'Muzimi-ciallo/BGUMCL' && github.ref == 'refs/heads/fix/release-notes-v1.4.13'",
+      "runs-on": "ubuntu-latest",
+      "timeout-minutes": 5,
+      "permissions": {
+        "contents": "write"
+      },
+      "steps": [
+        {
+          "name": "Patch only the release body after metadata verification",
+          "shell": "python",
+          "env": {
+            "GH_TOKEN": "${{ github.token }}"
+          },
+          "run": "import hashlib, json, os, subprocess\nREPO = \"Muzimi-ciallo/BGUMCL\"\nTAG = \"v1.4.13\"\nRID = 502562015\nSOURCE = \"205f9cf4a2650fceada3848ea4f4a9c99ab7ffe8\"\nOLDHASH = \"b64a02fdcda52720a81cc49b5f6e2f4348ec8612bc50a88fb692fef7d3bb256a\"\nASSETS = [[965745772,\"BGUMCL_1.4.13_windows_x86_64_portable.exe\",40279027,\"sha256:dff45bba4f19b67f722618695e9c9c3142370addc2c395df3d3703fffc00ec2a\"],[965746000,\"SHA256SUMS.txt\",109,\"sha256:764c3af0380edff58356a1bea054c9d73d87637104fbf5afc45de6837db256d8\"]]\nNOTES = \"## 1.4.13 更新内容\\n\\n### 国内下载与发布\\n- 修复国内镜像自动发布时，安装包上传失败或超时仍可能先更新版本清单的问题；现在只有便携版附件完整下载且校验通过，才同步国内更新清单，避免出现提示可更新、实际安装包缺失的情况。\\n- 优化大文件上传：延长超时时间，最多尝试上传三次；失败后重新查询附件状态，若文件已存在则优先验证，避免重复上传。校验未通过则明确结束任务，不更新国内清单。\\n- 新增 GitHub 与 Gitee 公开安装包的完整性验证：检查文件大小与 SHA-256，保证镜像文件和正式发布包一致。\\n- 增加指定版本补同步及版本顺序保护，避免补发旧版本时将国内更新清单回退；保留原有 GitHub、代理和国内镜像回退机制。\\n\\n### 构建与版本\\n- Windows x64 便携版升级至 1.4.13，统一前端、Tauri 与 Rust 工作区版本及锁文件，已通过前端类型检查、后端编译检查、回归测试与便携资源检查。\\n- 本次未修改启动器客户端的功能。国内镜像是否可下载，以实际附件同步、校验结果为准。\\n\\n[查看 v1.4.12 → v1.4.13 完整变更](https://github.com/Muzimi-ciallo/BGUMCL/compare/v1.4.12...v1.4.13)\"\nKEY = \"\\n\\n校验方法：\"\ndef ensure(ok, msg):\n    if not ok: raise RuntimeError(msg)\ndef api(path, payload=None):\n    cmd=[\"gh\",\"api\",f\"repos/{REPO}/{path}\"]\n    if payload is not None: cmd.extend([\"--method\",\"PATCH\",\"--input\",\"-\"])\n    result = subprocess.run(cmd,input=json.dumps(payload).encode() if payload is not None else None,stdout=subprocess.PIPE,check=True)\n    return json.loads(result.stdout)\ndef digest(s): return hashlib.sha256(s.encode(\"utf-8\")).hexdigest()\ndef state(r):\n    ensure(r[\"id\"]==RID and r[\"tag_name\"]==TAG and r[\"name\"]==\"BGUMCL 1.4.13\" and not r[\"draft\"] and not r[\"prerelease\"] and r[\"target_commitish\"]==SOURCE,\"Unexpected release metadata\")\n    ensure(api(\"commits/\"+TAG)[\"sha\"]==SOURCE,\"Tag points elsewhere\")\n    actual=sorted([a[\"id\"],a[\"name\"],a[\"size\"],a.get(\"digest\")] for a in r[\"assets\"])\n    ensure(actual==sorted(ASSETS),\"Release assets differ; refusing changes\")\nensure(os.environ[\"GITHUB_REPOSITORY\"]==REPO and os.environ[\"GITHUB_REF\"]==\"refs/heads/fix/release-notes-v1.4.13\",\"wrong execution scope\")\nr=api(f\"releases/tags/{TAG}\");state(r)\nold=r[\"body\"]\nif \"\\n\\n\"+NOTES+KEY in old:\n    base=old.replace(\"\\n\\n\"+NOTES+KEY,KEY,1)\n    ensure(digest(base)==OLDHASH,\"Unexpected surrounding release notes\")\n    print(\"The exact updated body is already present.\")\nelse:\n    ensure(digest(old)==OLDHASH and old.count(KEY)==1,\"Release body changed; do not overwrite\")\n    new=old.replace(KEY,\"\\n\\n\"+NOTES+KEY,1)\n    state(api(f\"releases/tags/{TAG}\"))\n    ensure(api(f\"releases/{RID}\")[\"body\"]==old,\"Release changed during verification\")\n    result=api(f\"releases/{RID}\",{\"body\":new});state(result)\n    ensure(result[\"body\"]==new,\"GitHub returned unexpected release notes\")\n    final=api(f\"releases/tags/{TAG}\");state(final)\n    ensure(final[\"body\"]==new,\"Published notes differ\")\n    print(\"Updated release description only; original text, source tag, asset IDs, bytes, and hashes preserved.\")\nprint(\"BGUMCL v1.4.13 notes successfully verified: https://github.com/\"+REPO+\"/releases/tag/\"+TAG)"
+        }
+      ]
+    }
+  }
+}
