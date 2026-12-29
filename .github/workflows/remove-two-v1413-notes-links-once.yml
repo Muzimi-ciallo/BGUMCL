@@ -1,0 +1,31 @@
+{
+  "name": "Remove two BGUMCL v1.4.13 release-note links only",
+  "on": {
+    "push": {
+      "branches": [
+        "fix/remove-v1413-notes-links"
+      ]
+    }
+  },
+  "permissions": {},
+  "jobs": {
+    "edit": {
+      "if": "github.repository == 'Muzimi-ciallo/BGUMCL' && github.ref == 'refs/heads/fix/remove-v1413-notes-links'",
+      "runs-on": "ubuntu-latest",
+      "timeout-minutes": 5,
+      "permissions": {
+        "contents": "write"
+      },
+      "steps": [
+        {
+          "name": "Check exact current body and remove only requested links",
+          "shell": "python",
+          "env": {
+            "GH_TOKEN": "${{ github.token }}"
+          },
+          "run": "import hashlib, json, os, subprocess\nREPO=\"Muzimi-ciallo/BGUMCL\"\nTAG=\"v1.4.13\"\nRID=502562015\nSOURCE=\"205f9cf4a2650fceada3848ea4f4a9c99ab7ffe8\"\nOLDHASH=\"b67005817497944223018912b8fea4ec3498fb3b546552adb77ffc3488fe0462\"\nLINK1=\"\\n\\n[查看 v1.4.12 → v1.4.13 完整变更](https://github.com/Muzimi-ciallo/BGUMCL/compare/v1.4.12...v1.4.13)\"\nLINK2=\"；[已通过的构建与回归测试](https://github.com/Muzimi-ciallo/BGUMCL/actions/runs/52541512890)\"\nASSETS=[[965745772,\"BGUMCL_1.4.13_windows_x86_64_portable.exe\",40279027,\"sha256:dff45bba4f19b67f722618695e9c9c3142370addc2c395df3d3703fffc00ec2a\"],[965746000,\"SHA256SUMS.txt\",109,\"sha256:764c3af0380edff58356a1bea054c9d73d87637104fbf5afc45de6837db256d8\"]]\ndef require(ok,why):\n    if not ok:raise RuntimeError(why)\ndef api(path,payload=None):\n    cmd=[\"gh\",\"api\",f\"repos/{REPO}/{path}\"]\n    if payload is not None:cmd.extend([\"--method\",\"PATCH\",\"--input\",\"-\"])\n    return json.loads(subprocess.run(cmd,input=json.dumps(payload).encode() if payload is not None else None,stdout=subprocess.PIPE,check=True).stdout)\ndef check(r):\n    require(r[\"id\"]==RID and r[\"tag_name\"]==TAG and r[\"name\"]==\"BGUMCL 1.4.13\" and not r[\"draft\"] and not r[\"prerelease\"] and r[\"target_commitish\"]==SOURCE,\"unexpected release\")\n    require(api(\"commits/\"+TAG)[\"sha\"]==SOURCE,\"tag mismatch\")\n    require(sorted([a[\"id\"],a[\"name\"],a[\"size\"],a.get(\"digest\")] for a in r[\"assets\"])==sorted(ASSETS),\"asset mismatch\")\nrequire(os.environ[\"GITHUB_REPOSITORY\"]==REPO and os.environ[\"GITHUB_REF\"]==\"refs/heads/fix/remove-v1413-notes-links\",\"unexpected branch\")\nr=api(f\"releases/tags/{TAG}\");check(r)\nold=r[\"body\"]\nrequire(hashlib.sha256(old.encode()).hexdigest()==OLDHASH,\"body changed; no overwrite\")\nrequire(old.count(LINK1)==1 and old.count(LINK2)==1,\"expected exact links not found\")\nnew=old.replace(LINK1,\"\",1).replace(LINK2,\"\",1)\nrequire(new.count(\"校验方法：\")==1 and \"来源：\"+SOURCE+\"。\" in new and \"## 1.4.13 更新内容\" in new,\"unintended body change\")\nrequire(api(f\"releases/{RID}\")[\"body\"]==old,\"body changed concurrently\")\nedited=api(f\"releases/{RID}\",{\"body\":new});check(edited)\nreported=api(f\"releases/tags/{TAG}\");check(reported)\nrequire(edited[\"body\"]==reported[\"body\"]==new,\"unexpected edited notes\")\nprint(\"Verified requested two links removed only; release ID, tag, executable and checksum assets unchanged. BODY_SHA=\"+hashlib.sha256(new.encode()).hexdigest())"
+        }
+      ]
+    }
+  }
+}
