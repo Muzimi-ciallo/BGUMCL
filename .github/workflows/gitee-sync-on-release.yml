@@ -6,131 +6,252 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to sync, e.g. v1.3.14"
+        description: "Release tag to sync, e.g. v1.4.12"
         required: true
 
 permissions:
   contents: read
 
+# Serialize releases/backfills writing the same Gitee main.
+concurrency:
+  group: gitee-release-sync
+  cancel-in-progress: false
+
 jobs:
   sync-gitee:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     env:
       GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
       GITEE_OWNER: Muzimimiao
       GITEE_BGUMCL_REPO: BGUMCL
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.event.inputs.release_tag || github.event.release.tag_name }}
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: main
           fetch-depth: 0
 
-      - name: Prepare metadata
+      - name: Prepare and verify GitHub Windows portable asset
         id: meta
         shell: bash
         run: |
-          TAG="${{ github.event.inputs.release_tag || github.event.release.tag_name }}"
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Expected a stable release tag vMAJOR.MINOR.PATCH."
+            exit 1
+          fi
           VERSION="${TAG#v}"
           ASSET_NAME="BGUMCL_${VERSION}_windows_x86_64_portable.exe"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          RELEASE=$(gh api "repos/$GH_REPO/releases/tags/$TAG")
+          ASSET=$(jq -ce --arg name "$ASSET_NAME" '
+            if .draft or .prerelease then error("Not a published stable release")
+            else [.assets[] | select(.name == $name and .state == "uploaded" and .size > 0)]
+              | if length == 1 then .[0] else error("Required portable asset missing or ambiguous") end
+            end' <<< "$RELEASE")
+          ASSET_DIR=$(mktemp -d "$RUNNER_TEMP/gitee-assets.XXXXXX")
+          for attempt in 1 2 3; do
+            if gh release download "$TAG" --repo "$GH_REPO" --pattern "$ASSET_NAME" --dir "$ASSET_DIR" --clobber; then
+              if [[ $(stat -c%s "$ASSET_DIR/$ASSET_NAME") == "$(jq -r .size <<< "$ASSET")" ]]; then
+                break
+              fi
+            fi
+            if [[ "$attempt" == 3 ]]; then
+              echo "::error::Failed to download the complete GitHub portable asset."
+              exit 1
+            fi
+            sleep "$((attempt * 10))"
+          done
+          SHA=$(sha256sum "$ASSET_DIR/$ASSET_NAME" | cut -d' ' -f1)
+          DIGEST=$(jq -r '.digest // empty' <<< "$ASSET")
+          if [[ -n "$DIGEST" && "$DIGEST" != "sha256:$SHA" ]]; then
+            echo "::error::GitHub portable asset digest mismatch."
+            exit 1
+          fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "asset_name=$ASSET_NAME" >> "$GITHUB_OUTPUT"
+          echo "asset_dir=$ASSET_DIR" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
+          echo "GitHub portable asset SHA256: $SHA"
 
-      - name: Download Windows portable asset from GitHub release
-        id: download
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.meta.outputs.tag }}
-          ASSET_NAME: ${{ steps.meta.outputs.asset_name }}
-        run: |
-          if gh release view "$TAG" --repo "${{ github.repository }}" --json assets --jq '.assets[].name' | grep -Fxq "$ASSET_NAME"; then
-            gh release download "$TAG" --repo "${{ github.repository }}" --pattern "$ASSET_NAME" --dir .
-            echo "asset_found=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "asset_found=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Create Gitee release (if missing)
-        shell: bash
-        env:
-          TAG: ${{ steps.meta.outputs.tag }}
-          VERSION: ${{ steps.meta.outputs.version }}
-        run: |
-          API="https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_BGUMCL_REPO}"
-          EXISTS=$(curl -fsS -X GET "${API}/releases/tags/${TAG}?access_token=${GITEE_TOKEN}" 2>/dev/null || true)
-          if echo "$EXISTS" | grep -q '"id"'; then
-            echo "Gitee release ${TAG} already exists."
-          else
-            curl -fsS -X POST "${API}/releases" \
-              -H "Content-Type: application/json" \
-              -d "{\"access_token\":\"${GITEE_TOKEN}\",\"tag_name\":\"${TAG}\",\"name\":\"BGUMCL ${VERSION}\",\"body\":\"自动同步自 GitHub Release\",\"target_commitish\":\"main\"}"
-            echo "Created Gitee release ${TAG}."
-          fi
-
-      - name: Upload portable asset to Gitee release
-        if: steps.download.outputs.asset_found == 'true'
-        shell: bash
-        env:
-          TAG: ${{ steps.meta.outputs.tag }}
-          ASSET_NAME: ${{ steps.meta.outputs.asset_name }}
-        run: |
-          API="https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_BGUMCL_REPO}"
-          REL_ID=$(curl -fsS -X GET "${API}/releases/tags/${TAG}?access_token=${GITEE_TOKEN}" | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
-          # Best-effort upload with a short timeout. The manifest and code sync
-          # must not be delayed by a large attachment upload.
-          curl -fsS --connect-timeout 30 --max-time 120 -X POST "${API}/releases/${REL_ID}/attach_files" \
-            -F "access_token=${GITEE_TOKEN}" \
-            -F "file=@${ASSET_NAME}" || echo "Upload failed or timed out (asset may already exist), continuing."
-
-      - name: Update Gitee update.json
+      - name: Create or find Gitee release
+        id: release
         shell: bash
         env:
           VERSION: ${{ steps.meta.outputs.version }}
-          TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          # Make sure we have the latest update.json from GitHub main.
-          git fetch origin main
-          git checkout main
-          git pull --ff-only origin main || true
-          python3 - <<PY
-          import json
-          ver = "$VERSION"
-          tag = "$TAG"
-          data = {
-              "version": ver,
-              "base_url": f"https://github.com/Muzimi-ciallo/BGUMCL/releases/download/{tag}",
-              "release_notes": "",
-              "published_at": "",
+          : "${GITEE_TOKEN:?GITEE_TOKEN is required}"
+          API="https://gitee.com/api/v5/repos/$GITEE_OWNER/$GITEE_BGUMCL_REPO"
+          git remote add gitee "https://$GITEE_OWNER:$GITEE_TOKEN@gitee.com/$GITEE_OWNER/$GITEE_BGUMCL_REPO.git"
+          BODY=$(mktemp "$RUNNER_TEMP/gitee-release.XXXXXX")
+          get_release() {
+            curl -sS --connect-timeout 30 --max-time 90 --retry 3 --retry-max-time 180 \
+              --get --data-urlencode "access_token=$GITEE_TOKEN" \
+              -o "$BODY" -w '%{http_code}' "$API/releases/tags/$TAG"
           }
-          with open("update.json", "w", encoding="utf-8") as f:
-              json.dump(data, f, ensure_ascii=False, indent=2)
-              f.write("\n")
-          PY
-          API="https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_BGUMCL_REPO}/contents/update.json"
-          # Get current sha (if file exists)
-          SHA=$(curl -fsS -X GET "${API}?access_token=${GITEE_TOKEN}" | python3 -c "import sys,json; print(json.load(sys.stdin).get('sha',''))" 2>/dev/null || true)
-          B64=$(base64 -w0 update.json)
-          if [ -n "$SHA" ]; then
-            curl -fsS -X PUT "${API}" \
-              -H "Content-Type: application/json" \
-              -d "{\"access_token\":\"${GITEE_TOKEN}\",\"content\":\"${B64}\",\"sha\":\"${SHA}\",\"message\":\"chore: update update.json to ${TAG}\",\"branch\":\"main\"}"
-          else
-            curl -fsS -X POST "${API}" \
-              -H "Content-Type: application/json" \
-              -d "{\"access_token\":\"${GITEE_TOKEN}\",\"content\":\"${B64}\",\"message\":\"chore: update update.json to ${TAG}\",\"branch\":\"main\"}"
+          STATUS=$(get_release)
+          case "$STATUS" in
+            200) ;;
+            404)
+              # Bind new releases to the exact source tag, never move an
+              # already-existing Gitee tag or target an older Gitee main.
+              git push gitee "refs/tags/$TAG:refs/tags/$TAG"
+              SOURCE_COMMIT=$(git rev-parse "refs/tags/$TAG^{commit}")
+              # POST can succeed despite a timeout. Re-read the tag before
+              # declaring failure; do not blindly create another release.
+              if ! curl -fsS --connect-timeout 30 --max-time 180 \
+                -X POST "$API/releases" \
+                -H "Content-Type: application/json" \
+                -d "$(jq -nc --arg token "$GITEE_TOKEN" --arg tag "$TAG" --arg version "$VERSION" --arg commit "$SOURCE_COMMIT" \
+                  '{access_token:$token, tag_name:$tag, name:("BGUMCL "+$version),
+                    body:"自动同步自 GitHub Release", target_commitish:$commit}')" \
+                -o "$BODY"; then
+                echo "::warning::Release creation response failed; checking whether it succeeded."
+              fi
+              for attempt in 1 2 3; do
+                STATUS=$(get_release)
+                [[ "$STATUS" == 200 ]] && break
+                [[ "$STATUS" == 404 ]] || break
+                sleep "$((attempt * 10))"
+              done
+              ;;
+          esac
+          if [[ "$STATUS" != 200 ]]; then
+            echo "::error::Could not resolve Gitee release for $TAG (HTTP $STATUS)."
+            exit 1
           fi
-          echo "Gitee update.json updated to ${TAG}."
+          REL_ID=$(jq -er --arg tag "$TAG" 'select(.tag_name == $tag) | .id | numbers' "$BODY")
+          echo "release_id=$REL_ID" >> "$GITHUB_OUTPUT"
 
-      - name: Sync main (code) to Gitee
+      - name: Upload and verify exact public Gitee attachment
         shell: bash
+        env:
+          REL_ID: ${{ steps.release.outputs.release_id }}
+          ASSET_NAME: ${{ steps.meta.outputs.asset_name }}
+          ASSET_DIR: ${{ steps.meta.outputs.asset_dir }}
+          EXPECTED_SHA: ${{ steps.meta.outputs.sha256 }}
         run: |
+          API="https://gitee.com/api/v5/repos/$GITEE_OWNER/$GITEE_BGUMCL_REPO/releases/$REL_ID/attach_files"
+          # The updater maps the canonical GitHub URL to this exact Gitee URL.
+          # Use an anonymous full GET, not only HEAD or upload response status.
+          URL="https://gitee.com/$GITEE_OWNER/$GITEE_BGUMCL_REPO/releases/download/$TAG/$ASSET_NAME"
+          EXPECTED_SIZE=$(stat -c%s "$ASSET_DIR/$ASSET_NAME")
+          upload_succeeded=false
+          for attempt in 1 2 3 4; do
+            ATTACHMENTS=$(curl -fsS --connect-timeout 30 --max-time 90 --retry 3 --retry-max-time 180 \
+              --get --data-urlencode "access_token=$GITEE_TOKEN" "$API")
+            MATCHES=$(jq -ce --arg name "$ASSET_NAME" '
+              if type != "array" then error("Invalid Gitee attachment listing")
+              else [.[] | select(.name == $name)] end' <<< "$ATTACHMENTS")
+            COUNT=$(jq length <<< "$MATCHES")
+            if [[ "$COUNT" -gt 1 ]]; then
+              echo "::error::Multiple attachments have the required name; refusing to overwrite them."
+              exit 1
+            elif [[ "$COUNT" == 1 ]]; then
+              if curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 30 --max-time 600 \
+                --header "Accept-Encoding: identity" "$URL" -o "$ASSET_DIR/verified.exe"; then
+                ACTUAL_SHA=$(sha256sum "$ASSET_DIR/verified.exe" | cut -d' ' -f1)
+                ACTUAL_SIZE=$(stat -c%s "$ASSET_DIR/verified.exe")
+                if [[ "$ACTUAL_SHA" == "$EXPECTED_SHA" && "$ACTUAL_SIZE" == "$EXPECTED_SIZE" ]]; then
+                  echo "Verified $URL ($ACTUAL_SIZE bytes, SHA256 $ACTUAL_SHA)."
+                  exit 0
+                fi
+                echo "::warning::Gitee downloaded bytes are not identical to GitHub; retrying verification, not overwriting an existing attachment."
+              else
+                echo "::warning::The Gitee attachment is listed but the public download failed."
+              fi
+            elif [[ "$attempt" -le 3 && "$upload_succeeded" == false ]]; then
+              # A timed-out POST may have completed server-side. Re-list on
+              # every iteration before considering a retry. A successful POST
+              # is never repeated, even if the public download is delayed.
+              if curl -fsS --connect-timeout 30 --max-time 600 -X POST "$API" \
+                -F "access_token=$GITEE_TOKEN" \
+                -F "file=@$ASSET_DIR/$ASSET_NAME" -o "$ASSET_DIR/upload-response.json"; then
+                upload_succeeded=true
+              else
+                echo "::warning::Upload attempt $attempt failed; checking the release again before retrying."
+              fi
+            fi
+            if [[ "$attempt" -lt 4 ]]; then
+              sleep "$((attempt * 20))"
+            fi
+          done
+          echo "::error::Gitee attachment could not be verified. Leaving the Gitee update manifest unchanged."
+          exit 1
+
+      - name: Publish Gitee main and manifest together
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git fetch origin main
-          git checkout main
-          git pull --ff-only origin main || true
-          git remote add gitee "https://${GITEE_OWNER}:${GITEE_TOKEN}@gitee.com/${GITEE_OWNER}/${GITEE_BGUMCL_REPO}.git"
-          git fetch gitee main
-          if git push --force-with-lease=gitee/main gitee main:main 2>&1; then
-            echo "Pushed main to Gitee."
-          else
-            echo "::warning::Gitee code mirror push failed; update.json was already synchronized via API."
-          fi
+          MANIFEST=$(mktemp "$RUNNER_TEMP/gitee-update.XXXXXX")
+          export MANIFEST
+          for attempt in 1 2 3; do
+            git fetch gitee main
+            git checkout --detach refs/remotes/gitee/main
+            # Backfills may upload older assets but must not advertise them over
+            # newer verified versions. An invalid existing manifest fails closed.
+            DECISION=$(python3 - <<'PY'
+          import json, os, pathlib, re
+
+          def stable_version(ver):
+              if not isinstance(ver, str) or not re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", ver):
+                  raise ValueError(f"Invalid stable version: {ver!r}")
+              return tuple(map(int, ver.split(".")))
+
+          version = os.environ["VERSION"]
+          target = stable_version(version)
+          current_path = pathlib.Path("update.json")
+          data = {}
+          if current_path.exists():
+              current = json.loads(current_path.read_text(encoding="utf-8"))
+              old = stable_version(current["version"])
+              if old > target:
+                  print("skip")
+                  raise SystemExit(0)
+              if old == target:
+                  data = current
+
+          # Keep the canonical GitHub base URL for existing clients: their URL
+          # mapper prefers Gitee but also keeps the GitHub/proxy fallback chain.
+          data.update(version=version, base_url=f"https://github.com/{os.environ['GH_REPO']}/releases/download/{os.environ['TAG']}")
+          data.setdefault("release_notes", "")
+          data.setdefault("published_at", "")
+          pathlib.Path(os.environ["MANIFEST"]).write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          print("publish")
+          PY
+            )
+            if [[ "$DECISION" == skip ]]; then
+              echo "Older release backfilled; leaving newer Gitee main/manifest unchanged."
+              exit 0
+            fi
+
+            # One normal merge/commit, one normal push, no Contents API write or
+            # forced update. Keep Gitee-only history and changes. Resolve only
+            # the generated update.json if it conflicts; fail on other paths.
+            if ! git merge --no-ff --no-commit refs/remotes/origin/main; then
+              if [[ "$(git diff --name-only --diff-filter=U)" != "update.json" ]]; then
+                echo "::error::Gitee and GitHub code conflict outside update.json; manual merge required."
+                exit 1
+              fi
+            fi
+            cp "$MANIFEST" update.json
+            git add update.json
+            if git rev-parse --verify -q MERGE_HEAD >/dev/null || ! git diff --cached --quiet; then
+              git commit -m "chore: mirror GitHub and verified release $TAG"
+            fi
+            if git push gitee HEAD:refs/heads/main; then
+              echo "Gitee main and verified update.json synchronized."
+              exit 0
+            fi
+            # A concurrent push may have won since fetch. Fetch it and merge,
+            # rather than overwriting it, and repeat the version guard.
+            echo "::warning::Gitee main push failed; fetching latest remote state before retry."
+            sleep "$((attempt * 10))"
+          done
+          echo "::error::Could not publish Gitee main after three attempts."
+          exit 1
