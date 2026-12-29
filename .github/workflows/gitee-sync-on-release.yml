@@ -1,6 +1,9 @@
 name: Sync release to Gitee
 
 on:
+  push:
+    branches: [fix/gitee-backfill-v1.4.12]
+    paths: ['.github/workflows/gitee-sync-on-release.yml']
   release:
     types: [published]
   workflow_dispatch:
@@ -19,6 +22,8 @@ concurrency:
 
 jobs:
   sync-gitee:
+    # This temporary branch runs only its one controlled backfill push.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/fix/gitee-backfill-v1.4.12'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -27,7 +32,7 @@ jobs:
       GITEE_BGUMCL_REPO: BGUMCL
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
-      TAG: ${{ github.event.inputs.release_tag || github.event.release.tag_name }}
+      TAG: ${{ github.event_name == 'push' && 'v1.4.12' || github.event.inputs.release_tag || github.event.release.tag_name }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -91,6 +96,11 @@ jobs:
               -o "$BODY" -w '%{http_code}' "$API/releases/tags/$TAG"
           }
           STATUS=$(get_release)
+          # Backfill a known existing release only; never create Gitee refs/releases.
+          if [[ "$STATUS" != 200 ]]; then
+            echo "::error::Existing Gitee v1.4.12 release not found (HTTP $STATUS)."
+            exit 1
+          fi
           case "$STATUS" in
             200) ;;
             404)
@@ -122,6 +132,10 @@ jobs:
             exit 1
           fi
           REL_ID=$(jq -er --arg tag "$TAG" 'select(.tag_name == $tag) | .id | numbers' "$BODY")
+          if [[ "$TAG" != v1.4.12 || "$REL_ID" != 1538737 ]]; then
+            echo "::error::Unexpected Gitee release; refusing backfill."
+            exit 1
+          fi
           echo "release_id=$REL_ID" >> "$GITHUB_OUTPUT"
 
       - name: Upload and verify exact public Gitee attachment
