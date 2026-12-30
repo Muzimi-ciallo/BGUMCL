@@ -3020,6 +3020,11 @@
           }
         }
       },
+      "continueInstanceCreation": {
+        "error": {
+          "title": "No se pudo continuar creando la instancia"
+        }
+      },
       "finishModLoaderInstall": {
         "loading": "Instalando cargador de mods para {{instanceName}}",
         "success": "Cargador de mods instalado exitosamente",

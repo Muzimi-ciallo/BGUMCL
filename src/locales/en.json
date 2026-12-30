@@ -3020,6 +3020,11 @@
           }
         }
       },
+      "continueInstanceCreation": {
+        "error": {
+          "title": "Failed to continue game instance creation"
+        }
+      },
       "finishModLoaderInstall": {
         "loading": "Installing mod loader for {{instanceName}}",
         "success": "Mod loader installed successfully",

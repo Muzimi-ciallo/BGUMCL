@@ -3020,6 +3020,11 @@
           }
         }
       },
+      "continueInstanceCreation": {
+        "error": {
+          "title": "未能續建遊戲實例"
+        }
+      },
       "finishModLoaderInstall": {
         "loading": "方為 {{instanceName}} 置改囊載器",
         "success": "改囊載器置畢",

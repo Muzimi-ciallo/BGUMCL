@@ -3020,6 +3020,11 @@
           }
         }
       },
+      "continueInstanceCreation": {
+        "error": {
+          "title": "ゲームインスタンスの作成を続行できませんでした"
+        }
+      },
       "finishModLoaderInstall": {
         "loading": "{{instanceName}} にモッドローダーをインストール中",
         "success": "モッドローダーのインストールが完了しました",

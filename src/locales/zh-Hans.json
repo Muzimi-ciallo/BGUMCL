@@ -3020,6 +3020,11 @@
           }
         }
       },
+      "continueInstanceCreation": {
+        "error": {
+          "title": "继续创建游戏实例失败"
+        }
+      },
       "finishModLoaderInstall": {
         "loading": "正在为 {{instanceName}} 安装模组加载器",
         "success": "模组加载器安装完成",
