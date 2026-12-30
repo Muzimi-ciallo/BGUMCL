@@ -2,6 +2,13 @@
 
 BGUMCL follows [Semantic Versioning 2.0.0](http://semver.org/).
 
+## 1.4.15
+
+`2026-12-30`
+
+- 修复已安装的新版 Forge 被错误识别为旧版 Forge、导致 Java 17/21 无法自动选择的问题。
+- 保留旧版 Forge 的 Java 8 自动选择规则，并新增不同 Forge 版本格式的回归测试。
+
 ## 1.4.14
 
 `2026-12-30`

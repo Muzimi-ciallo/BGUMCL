@@ -42,17 +42,30 @@ pub async fn select_java_runtime(
 }
 
 pub fn requires_java_8(instance: &Instance) -> bool {
-  matches!(
+  if !matches!(
     instance.mod_loader.loader_type,
     crate::instance::models::misc::ModLoaderType::Forge
       | crate::instance::models::misc::ModLoaderType::LegacyForge
-  ) && instance
-    .mod_loader
-    .version
+  ) {
+    return false;
+  }
+
+  // Installed Forge patches can store the full Maven/installer version, e.g.
+  // "1.20.1-forge-47.4.26", while newly selected loaders use "47.4.26".
+  // Parse the Forge version, not the Minecraft version prefix.
+  let version = instance.mod_loader.version.trim();
+  let game_prefix = format!("{}-", instance.version);
+  let version = version.strip_prefix(&game_prefix).unwrap_or(version);
+  let version = version.strip_prefix("forge-").unwrap_or(version);
+  // Do not interpret a bare Minecraft version as a Forge build.
+  if version == instance.version {
+    return false;
+  }
+  version
     .split('.')
     .next()
     .and_then(|v| v.parse::<u32>().ok())
-    .is_some_and(|v| v < 25)
+    .is_some_and(|v| (1..25).contains(&v))
 }
 
 fn best_runtime<'a>(
@@ -123,6 +136,52 @@ async fn get_minimum_java_version_by_client(
 #[cfg(test)]
 mod tests {
   use super::*;
+  #[test]
+  fn forge_patch_versions_select_the_correct_java_major() {
+    use crate::instance::models::misc::ModLoaderType;
+    let javas = [8, 17, 21, 25].map(|major_version| JavaInfo {
+      major_version,
+      arch: "x86_64".into(),
+      ..Default::default()
+    });
+    for (game, loader, minimum, expected) in [
+      ("1.20.1", "1.20.1-forge-47.4.26", 17, 17),
+      ("1.20.1", "1.20.1-47.4.26", 17, 17),
+      ("1.20.1", "47.4.26", 17, 17),
+      ("1.20.1", "1.20.1", 17, 17),
+      ("1.20.1", "unknown", 17, 17),
+      ("1.12.2", "1.12.2-forge-14.23.5.2860", 8, 8),
+      ("1.12.2", "1.12.2-14.23.5.2860", 8, 8),
+      ("1.12.2", "14.23.5.2860", 8, 8),
+      ("1.13.2", "1.13.2-forge-25.0.219", 8, 8),
+      ("1.21.1", "1.21.1-forge-52.0.16", 21, 21),
+    ] {
+      let mut instance = Instance::default();
+      instance.version = game.into();
+      instance.mod_loader.loader_type = ModLoaderType::Forge;
+      instance.mod_loader.version = loader.into();
+      assert_eq!(
+        requires_java_8(&instance),
+        game == "1.12.2",
+        "incorrect legacy classification for {loader}"
+      );
+      assert_eq!(
+        best_runtime(&javas, minimum, "x86_64", requires_java_8(&instance))
+          .unwrap()
+          .major_version,
+        expected,
+        "incorrect Java selection for {loader}"
+      );
+    }
+    let mut instance = Instance::default();
+    instance.version = "1.12.2".into();
+    instance.mod_loader.loader_type = ModLoaderType::LegacyForge;
+    instance.mod_loader.version = "1.12.2-14.23.5.2860".into();
+    assert!(requires_java_8(&instance));
+    instance.mod_loader.loader_type = ModLoaderType::Fabric;
+    assert!(!requires_java_8(&instance));
+  }
+
   #[test]
   fn auto_selection_prefers_required_major_and_native_arch() {
     let javas =

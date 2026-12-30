@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "BGUMCL"
-version = "1.4.14"
+version = "1.4.15"
 dependencies = [
  "async-speed-limit",
  "async-trait",
@@ -5888,7 +5888,7 @@ checksum = "8ee5873ec9cce0195efcb7a4e9507a04cd49aec9c83d0389df45b1ef7ba2e649"
 
 [[package]]
 name = "sjmcl-macros"
-version = "1.4.14"
+version = "1.4.15"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5897,7 +5897,7 @@ dependencies = [
 
 [[package]]
 name = "sjmcl-types"
-version = "1.4.14"
+version = "1.4.15"
 dependencies = [
  "serde",
  "serde_json",
