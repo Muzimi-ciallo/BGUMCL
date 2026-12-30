@@ -1448,14 +1448,40 @@ pub async fn finish_mod_loader_install(app: AppHandle, instance_id: String) -> B
         instance.mod_loader.status = ModLoaderStatus::Installing;
       };
 
-      let install_profile_dir = instance.version_path.join("install_profile.json");
-      if install_profile_dir.exists()
-        && !client_info
-          .downloads
-          .contains_key(crate::instance::helpers::loader::forge::LEGACY_ARCHIVE)
-      {
-        let install_profile = load_json_async::<InstallProfile>(&install_profile_dir).await?;
-        execute_processors(&app, &instance, &client_info, &install_profile).await?;
+      let result: BGUMCLResult<()> = async {
+        let install_profile_dir = instance.version_path.join("install_profile.json");
+        if install_profile_dir.exists()
+          && !client_info
+            .downloads
+            .contains_key(crate::instance::helpers::loader::forge::LEGACY_ARCHIVE)
+        {
+          let install_profile = load_json_async::<InstallProfile>(&install_profile_dir).await?;
+          execute_processors(&app, &instance, &client_info, &install_profile).await?;
+        }
+        if instance.mod_loader.loader_type == ModLoaderType::Forge {
+          let lib_dir =
+            get_instance_subdir_path_by_id(&app, &instance_id, &InstanceSubdirType::Libraries)
+              .ok_or(InstanceError::InvalidSourcePath)?;
+          crate::instance::helpers::loader::forge::verify_forge_local_libraries(
+            &lib_dir,
+            &client_info,
+          )?;
+        }
+        Ok(())
+      }
+      .await;
+      if let Err(err) = result {
+        let failed = {
+          let binding = app.state::<Mutex<HashMap<String, Instance>>>();
+          let mut state = binding.lock()?;
+          let instance = state
+            .get_mut(&instance_id)
+            .ok_or(InstanceError::InstanceNotFoundByID)?;
+          instance.mod_loader.status = ModLoaderStatus::DownloadFailed;
+          instance.clone()
+        };
+        failed.save_json_cfg().await?;
+        return Err(err);
       }
     }
     _ => {}

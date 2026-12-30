@@ -159,6 +159,74 @@ pub async fn install_forge_loader(
   Ok(())
 }
 
+// Forge marks bundled libraries and processor outputs with an empty URL. These
+// are still classpath entries, but there is no Maven download to schedule.
+fn forge_download_task(lib_dir: &Path, lib: &LibrariesValue) -> BGUMCLResult<Option<PTaskParam>> {
+  let Some(artifact) = lib.downloads.as_ref().and_then(|d| d.artifact.as_ref()) else {
+    return Ok(None);
+  };
+  if artifact.url.is_empty() {
+    return Ok(None);
+  }
+  // Retain the installer's actual repository, so mirror fallback still works.
+  Ok(Some(PTaskParam::Download(DownloadParam {
+    src: Url::parse(&artifact.url)?,
+    dest: lib_dir.join(convert_library_name_to_path(&lib.name, None)?),
+    filename: None,
+    sha1: (!artifact.sha1.is_empty()).then(|| artifact.sha1.clone()),
+  })))
+}
+
+pub(crate) fn verify_forge_local_libraries(
+  lib_dir: &Path,
+  info: &McClientInfo,
+) -> BGUMCLResult<()> {
+  use crate::instance::helpers::client_json::{FeaturesInfo, IsAllowed};
+  use crate::utils::fs::{normalize_relative_path, validate_sha1};
+  use sjmcl_types::error::BGUMCLError;
+
+  for lib in info
+    .patches
+    .iter()
+    .filter(|p| p.id == "forge")
+    .flat_map(|p| &p.libraries)
+  {
+    let Some(artifact) = lib.downloads.as_ref().and_then(|d| d.artifact.as_ref()) else {
+      continue;
+    };
+    if !artifact.url.is_empty()
+      || !lib.is_allowed(&FeaturesInfo::default(), std::env::consts::ARCH)?
+    {
+      continue;
+    }
+    let relative = convert_library_name_to_path(&lib.name, None)?;
+    let path = lib_dir.join(normalize_relative_path(Path::new(&relative))?);
+    let metadata = fs::metadata(&path).map_err(|err| {
+      BGUMCLError(format!(
+        "Missing Forge runtime library {} at {}: {err}",
+        lib.name,
+        path.display()
+      ))
+    })?;
+    if !metadata.is_file()
+      || metadata.len() == 0
+      || (artifact.size > 0 && metadata.len() != artifact.size as u64)
+    {
+      return Err(BGUMCLError(format!(
+        "Invalid Forge runtime library {} at {}: expected {} bytes, found {}",
+        lib.name,
+        path.display(),
+        artifact.size,
+        metadata.len()
+      )));
+    }
+    if !artifact.sha1.is_empty() {
+      validate_sha1(path, artifact.sha1.to_ascii_lowercase())?;
+    }
+  }
+  Ok(())
+}
+
 pub async fn download_forge_libraries(
   app: &AppHandle,
   instance: &mut Instance,
@@ -376,24 +444,9 @@ pub async fn download_forge_libraries(
       add_library_entry(&mut client_info.libraries, name, Some(lib.clone()))?;
       add_library_entry(&mut loader_libraries, name, Some(lib.clone()))?;
 
-      let artifact = lib
-        .downloads
-        .as_ref()
-        .and_then(|downloads| downloads.artifact.as_ref());
-      let Some(artifact) = artifact else {
-        continue;
-      };
-
-      task_params.push(PTaskParam::Download(DownloadParam {
-        // Keep the installer-provided Maven URL. The downloader adds the
-        // BMCLAPI mirror while retaining this exact repository as fallback;
-        // converting it here loses the distinction between Forge Maven and
-        // third-party repositories.
-        src: Url::parse(&artifact.url)?,
-        dest: lib_dir.join(&convert_library_name_to_path(name, None)?),
-        filename: None,
-        sha1: (!artifact.sha1.is_empty()).then(|| artifact.sha1.clone()),
-      }));
+      if let Some(task) = forge_download_task(lib_dir, lib)? {
+        task_params.push(task);
+      }
     }
 
     let arguments = forge_info.arguments.clone();
@@ -416,22 +469,9 @@ pub async fn download_forge_libraries(
     });
 
     for lib in profile.libraries.iter() {
-      let name = &lib.name;
-      let artifact = lib
-        .downloads
-        .as_ref()
-        .and_then(|downloads| downloads.artifact.as_ref());
-      let Some(artifact) = artifact else {
-        continue;
-      };
-
-      let rel = convert_library_name_to_path(&name.to_string(), None)?;
-      task_params.push(PTaskParam::Download(DownloadParam {
-        src: Url::parse(&artifact.url)?,
-        dest: lib_dir.join(&rel),
-        filename: None,
-        sha1: (!artifact.sha1.is_empty()).then(|| artifact.sha1.clone()),
-      }));
+      if let Some(task) = forge_download_task(lib_dir, lib)? {
+        task_params.push(task);
+      }
     }
   } else {
     // It's legacy version Forge installer
@@ -737,6 +777,100 @@ pub struct LegacyInstallProfile {
 pub struct LegacyLibrariesValue {
   pub name: String,
   pub url: Option<String>,
+}
+
+#[cfg(test)]
+mod modern_tests {
+  use super::*;
+
+  // Real Forge 1.21.1-52.1.22 version.json: install_profile's PATCHED client
+  // coordinate is written by the binarypatcher processor, not hosted on Maven.
+  fn patched_client() -> LibrariesValue {
+    serde_json::from_str(
+      r#"{
+      "name":"net.minecraftforge:forge:1.21.1-52.1.22:client",
+      "downloads":{"artifact":{
+        "path":"net/minecraftforge/forge/1.21.1-52.1.22/forge-1.21.1-52.1.22-client.jar",
+        "url":"","sha1":"1a83ce5acc826f5d71c7f7ce29a3908df7251049","size":28056424
+      }}
+    }"#,
+    )
+    .unwrap()
+  }
+
+  #[test]
+  fn generated_client_is_not_downloaded_but_remains_on_classpath() {
+    let lib = patched_client();
+    let root = Path::new("libraries");
+    assert!(forge_download_task(root, &lib).unwrap().is_none());
+    let mut patch = McClientInfo {
+      id: "forge".into(),
+      priority: Some(30000),
+      ..Default::default()
+    };
+    add_library_entry(&mut patch.libraries, &lib.name, Some(lib.clone())).unwrap();
+    let mut info = McClientInfo {
+      patches: vec![McClientInfo::default(), patch],
+      ..Default::default()
+    };
+    reset_fields_from_patches(&mut info);
+    assert!(info.libraries.iter().any(|entry| entry.name == lib.name
+      && entry.downloads.as_ref().unwrap().artifact == lib.downloads.as_ref().unwrap().artifact));
+    let mut remote = lib;
+    let artifact = remote
+      .downloads
+      .as_mut()
+      .unwrap()
+      .artifact
+      .as_mut()
+      .unwrap();
+    let hash = artifact.sha1.clone();
+    artifact.url = "https://maven.minecraftforge.net/example.jar".into();
+    let Some(PTaskParam::Download(task)) = forge_download_task(root, &remote).unwrap() else {
+      panic!("remote dependency was lost")
+    };
+    assert_eq!(
+      task.src.as_str(),
+      "https://maven.minecraftforge.net/example.jar"
+    );
+    assert_eq!(task.sha1.as_deref(), Some(hash.as_str()));
+    remote
+      .downloads
+      .as_mut()
+      .unwrap()
+      .artifact
+      .as_mut()
+      .unwrap()
+      .url = "relative/path.jar".into();
+    assert!(forge_download_task(root, &remote).is_err());
+  }
+
+  #[test]
+  fn generated_client_must_exist_and_match_size_and_hash() {
+    let root = std::env::temp_dir().join(format!("bgumcl-modern-forge-{}", uuid::Uuid::new_v4()));
+    let mut lib = patched_client();
+    let dest = root.join(convert_library_name_to_path(&lib.name, None).unwrap());
+    let artifact = lib.downloads.as_mut().unwrap().artifact.as_mut().unwrap();
+    artifact.size = 3;
+    artifact.sha1 = "a9993e364706816aba3e25717850c26c9cd0d89d".into(); // SHA1("abc")
+    let info = McClientInfo {
+      patches: vec![McClientInfo {
+        id: "forge".into(),
+        libraries: vec![lib],
+        ..Default::default()
+      }],
+      ..Default::default()
+    };
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    assert!(verify_forge_local_libraries(&root, &info).is_err());
+    fs::write(&dest, b"a").unwrap();
+    assert!(verify_forge_local_libraries(&root, &info).is_err());
+    fs::write(&dest, b"abd").unwrap();
+    assert!(verify_forge_local_libraries(&root, &info).is_err());
+    fs::write(&dest, b"abc").unwrap();
+    assert!(verify_forge_local_libraries(&root, &info).is_ok());
+    fs::remove_dir_all(root).unwrap();
+  }
 }
 
 #[cfg(test)]

@@ -7,6 +7,7 @@ BGUMCL follows [Semantic Versioning 2.0.0](http://semver.org/).
 `2026-12-31`
 
 - 修复新版 Forge 安装器中本地生成的依赖被误当作网络下载，导致 relative URL without a base 的问题。
+- 安装结束前校验 Forge 本地生成依赖的文件大小和 SHA-1，失败状态可恢复。
 - 补全继续创建游戏实例失败的多语言提示。
 
 ## 1.4.15
