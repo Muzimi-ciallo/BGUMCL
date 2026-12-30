@@ -2,7 +2,7 @@ use rand::Rng;
 use sjmcl_types::error::BGUMCLResult;
 use sjmcl_types::partial::{PartialAccess, PartialUpdate};
 use std::fs;
-use std::path::{MAIN_SEPARATOR, PathBuf};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::Mutex;
 use tauri::path::BaseDirectory;
 use tauri::{AppHandle, Manager};
@@ -92,15 +92,16 @@ impl LauncherConfig {
       self.local_game_directories = dirs;
     }
 
-    for game_dir in &mut self.local_game_directories {
-      if game_dir.name == "CURRENT_DIR" {
-        game_dir.dir = crate::EXE_DIR.join(".minecraft");
-      }
-      if (game_dir.name == "CURRENT_DIR" || game_dir.name == "APP_DATA_SUBDIR")
-        && !game_dir.dir.exists()
-      {
-        let _ = fs::create_dir_all(&game_dir.dir);
-      }
+    for (dir, error) in
+      initialize_managed_game_directories(&mut self.local_game_directories, &crate::EXE_DIR)
+    {
+      // Leave configured paths intact if they are temporarily unavailable.
+      // Do not silently treat a failed initialization as a successful one.
+      log::warn!(
+        "Failed to initialize game directory {}: {}",
+        dir.display(),
+        error
+      );
     }
 
     // Extract assets if the application is portable
@@ -150,6 +151,111 @@ impl LauncherConfig {
   }
 }
 
+// Managed directories are usable immediately after first launch, including
+// when an existing empty root was created by an older launcher.
+fn initialize_managed_game_directories(
+  directories: &mut [GameDirectory],
+  exe_dir: &Path,
+) -> Vec<(PathBuf, std::io::Error)> {
+  let mut errors = Vec::new();
+  for directory in directories {
+    if directory.name == "CURRENT_DIR" {
+      directory.dir = exe_dir.join(".minecraft");
+    }
+
+    // The official launcher directory and explicitly added game directories
+    // are not ours to create or change during BGUMCL startup.
+    if !matches!(directory.name.as_str(), "CURRENT_DIR" | "APP_DATA_SUBDIR") {
+      continue;
+    }
+
+    let result = (|| -> std::io::Result<()> {
+      fs::create_dir_all(&directory.dir)?;
+      for subdir in ["versions", "assets", "libraries"] {
+        fs::create_dir_all(directory.dir.join(subdir))?;
+      }
+      Ok(())
+    })();
+    if let Err(error) = result {
+      errors.push((directory.dir.clone(), error));
+    }
+  }
+  errors
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn fresh_launcher_initializes_managed_game_folders_without_touching_custom_dirs() {
+    let root = std::env::temp_dir().join(format!("bgumcl-first-launch-{}", uuid::Uuid::new_v4()));
+    let exe_dir = root.join("portable");
+    let app_data = root.join("app-data").join(".minecraft");
+    let official = root.join("official");
+    let custom = root.join("custom");
+    let mut directories = vec![
+      GameDirectory {
+        name: "CURRENT_DIR".into(),
+        dir: PathBuf::new(),
+      },
+      GameDirectory {
+        name: "APP_DATA_SUBDIR".into(),
+        dir: app_data.clone(),
+      },
+      GameDirectory {
+        name: "OFFICIAL_DIR".into(),
+        dir: official.clone(),
+      },
+      GameDirectory {
+        name: "CUSTOM".into(),
+        dir: custom.clone(),
+      },
+    ];
+
+    assert!(initialize_managed_game_directories(&mut directories, &exe_dir).is_empty());
+    assert_eq!(directories[0].dir, exe_dir.join(".minecraft"));
+    for managed in [&directories[0].dir, &app_data] {
+      for child in ["versions", "assets", "libraries"] {
+        assert!(managed.join(child).is_dir());
+      }
+    }
+    assert!(!official.exists());
+    assert!(!custom.exists());
+
+    // Repeated launch must be idempotent and preserve existing instances.
+    let existing = directories[0].dir.join("versions").join("existing.json");
+    fs::write(&existing, b"existing instance").unwrap();
+    assert!(initialize_managed_game_directories(&mut directories, &exe_dir).is_empty());
+    assert_eq!(fs::read(&existing).unwrap(), b"existing instance");
+    // If an older release only created the empty root, fill in missing folders.
+    fs::remove_dir(directories[0].dir.join("assets")).unwrap();
+    assert!(initialize_managed_game_directories(&mut directories, &exe_dir).is_empty());
+    assert!(directories[0].dir.join("assets").is_dir());
+
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn managed_game_folder_initialization_reports_file_collision() {
+    let root = std::env::temp_dir().join(format!(
+      "bgumcl-first-launch-collision-{}",
+      uuid::Uuid::new_v4()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let blocked = root.join(".minecraft");
+    fs::write(&blocked, b"do not overwrite").unwrap();
+    let mut directories = vec![GameDirectory {
+      name: "CURRENT_DIR".into(),
+      dir: PathBuf::new(),
+    }];
+    let errors = initialize_managed_game_directories(&mut directories, &root);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].0, blocked);
+    assert_eq!(fs::read(&blocked).unwrap(), b"do not overwrite");
+    fs::remove_dir_all(root).unwrap();
+  }
+}
 fn get_official_minecraft_directory(app: &AppHandle) -> GameDirectory {
   let minecraft_dir: PathBuf;
 

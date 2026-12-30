@@ -8,6 +8,7 @@ BGUMCL follows [Semantic Versioning 2.0.0](http://semver.org/).
 
 - 修复已安装的新版 Forge 被错误识别为旧版 Forge、导致 Java 17/21 无法自动选择的问题。
 - 保留旧版 Forge 的 Java 8 自动选择规则，并新增不同 Forge 版本格式的回归测试。
+- 修复首次启动时游戏目录初始化不完整的问题，自动创建 .minecraft 及 versions、assets、libraries，保留已有实例和自定义目录。
 
 ## 1.4.14
 
