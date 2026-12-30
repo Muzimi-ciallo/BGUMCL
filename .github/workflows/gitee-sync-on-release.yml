@@ -86,9 +86,16 @@ jobs:
           git remote add gitee "https://$GITEE_OWNER:$GITEE_TOKEN@gitee.com/$GITEE_OWNER/$GITEE_BGUMCL_REPO.git"
           BODY=$(mktemp "$RUNNER_TEMP/gitee-release.XXXXXX")
           get_release() {
-            curl -sS --connect-timeout 30 --max-time 90 --retry 3 --retry-max-time 180 \
+            local status
+            status=$(curl -sS --connect-timeout 30 --max-time 90 --retry 3 --retry-max-time 180 \
               --get --data-urlencode "access_token=$GITEE_TOKEN" \
-              -o "$BODY" -w '%{http_code}' "$API/releases/tags/$TAG"
+              -o "$BODY" -w '%{http_code}' "$API/releases/tags/$TAG") || return $?
+            # Gitee's missing-tag endpoint also returns HTTP 200 with JSON null.
+            # Malformed or unrelated responses must still fail closed.
+            if [[ "$status" == 200 ]] && jq -e 'type == "null"' "$BODY" >/dev/null 2>&1; then
+              status=404
+            fi
+            printf '%s' "$status"
           }
           STATUS=$(get_release)
           case "$STATUS" in
