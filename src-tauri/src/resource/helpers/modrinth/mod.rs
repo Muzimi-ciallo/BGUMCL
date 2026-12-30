@@ -3,7 +3,7 @@ pub mod misc;
 use hex;
 use misc::{
   ModrinthProject, ModrinthSearchRes, ModrinthVersionPack, get_modrinth_api, make_modrinth_request,
-  map_modrinth_file_to_version_pack,
+  map_modrinth_file_to_version_pack, map_pinned_modrinth_version,
 };
 use sha1::{Digest, Sha1};
 use sjmcl_types::error::BGUMCLResult;
@@ -98,7 +98,28 @@ pub async fn fetch_resource_version_packs_modrinth(
     mod_loader,
     game_versions,
     resource_type,
+    version_id,
   } = query;
+
+  // A pinned Modrinth dependency may have only a version ID. Do not substitute
+  // the latest release or filter away the project ID on compatibility mismatch;
+  // the resolver needs the real game's versions and loader labels to report it.
+  if let Some(version_id) = version_id {
+    let url = get_modrinth_api(OtherResourceApiEndpoint::VersionById, Some(version_id))?;
+    let client = app.state::<reqwest::Client>();
+    let result = make_modrinth_request::<ModrinthVersionPack, ()>(
+      &client,
+      &url,
+      OtherResourceRequestType::Get,
+    )
+    .await?;
+    if result.id.as_deref() != Some(version_id.as_str())
+      || (!resource_id.is_empty() && result.project_id != *resource_id)
+    {
+      return Err(ResourceError::ParseError.into());
+    }
+    return Ok(map_pinned_modrinth_version(result, resource_type));
+  }
 
   let url = get_modrinth_api(OtherResourceApiEndpoint::VersionPack, Some(resource_id))?;
 
@@ -220,6 +241,7 @@ pub async fn fetch_latest_mod_download_param_modrinth(
     mod_loader: mod_loader.to_string(),
     game_versions: vec![game_version.to_string()],
     resource_type: String::new(),
+    version_id: None,
   };
 
   let version_packs = fetch_resource_version_packs_modrinth(app, &query).await?;

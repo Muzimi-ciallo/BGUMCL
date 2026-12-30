@@ -486,6 +486,28 @@
       "content": "¿Confirmar eliminar al jugador \"{{name}}\"? ¡Esto no se puede deshacer!"
     }
   },
+  "DependencyPlan": {
+    "title": "Descargar mod y dependencias",
+    "loading": "Comprobando las dependencias requeridas…",
+    "summary": "{{gameVersion}} · {{loader}} · Dependencias requeridas: {{count}}",
+    "main": "Mod principal",
+    "required": "Dependencias requeridas",
+    "ready": "Pendiente de descarga",
+    "installed": "Instalado",
+    "unresolved": "Sin coincidencia",
+    "blocked": "No se encontraron algunas dependencias requeridas. La descarga con un clic no está disponible. Abra las entradas para revisarlas manualmente.",
+    "batch": "Descargar todo ({{count}} archivos)",
+    "onlyMain": "Descargar solo el mod principal",
+    "noRequired": "No hay dependencias requeridas pendientes de descarga.",
+    "genericError": "No se pudieron comprobar las dependencias. Inténtelo de nuevo.",
+    "retry": "Reintentar",
+    "conflict": "Dos descargas tienen el mismo nombre de archivo. No se añadieron a la cola.",
+    "optional": "Otras relaciones (sin descarga automática)",
+    "parent": "Requerido por {{name}}",
+    "target": "Objetivo de compatibilidad",
+    "destination": "Descargar en",
+    "chooseTarget": "Seleccione una versión de Minecraft y un cargador compatibles con el archivo principal."
+  },
   "DevToolbar": {
     "tooltip": "Barra de Herramientas de Desarrollo"
   },

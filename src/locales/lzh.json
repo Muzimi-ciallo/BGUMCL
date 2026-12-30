@@ -486,6 +486,28 @@
       "content": "誠欲刪戲者「{{name}}」乎？此舉不可復！"
     }
   },
+  "DependencyPlan": {
+    "title": "引改囊及先資",
+    "loading": "正查必需先資…",
+    "summary": "{{gameVersion}} · {{loader}} · 必需先資 {{count}} 項",
+    "main": "主改囊",
+    "required": "必需先資",
+    "ready": "待引",
+    "installed": "已置",
+    "unresolved": "未得相合者",
+    "blocked": "部分必需先資未得相合者，不可一鍵引。可開各項手查。",
+    "batch": "一鍵引（{{count}} 檔）",
+    "onlyMain": "僅引主改囊",
+    "noRequired": "無必需先資待引。",
+    "genericError": "未能畢查先資，請復試。",
+    "retry": "復試",
+    "conflict": "兩待引檔同名，已止入佇列。",
+    "optional": "餘關聯（不自引）",
+    "parent": "為 {{name}} 所引",
+    "target": "相容之標",
+    "destination": "引至",
+    "chooseTarget": "請擇與主檔相容之 Minecraft 版本及載器。"
+  },
   "DevToolbar": {
     "tooltip": "開發之欄"
   },

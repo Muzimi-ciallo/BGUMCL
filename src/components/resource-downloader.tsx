@@ -535,7 +535,7 @@ const ResourceDownloader: React.FC<ResourceDownloaderProps> = ({
   };
 
   return (
-    <VStack fontSize="xs" h="100%">
+    <VStack fontSize="xs" h="100%" minH={0}>
       <HStack gap={3}>
         <ResourceDownloaderMenu
           label={t("ResourceDownloader.label.tag")}
@@ -635,7 +635,7 @@ const ResourceDownloader: React.FC<ResourceDownloaderProps> = ({
         </Button>
       </HStack>
 
-      <Box flexGrow={1} w="100%" overflowX="hidden">
+      <Box flex="1" minH={0} w="100%" overflow="hidden">
         {isLoadingResourceList ? (
           <VStack mt={8}>
             <BeatLoader size={16} color="gray" />

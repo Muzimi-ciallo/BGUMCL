@@ -42,6 +42,8 @@ jobs:
           pnpm eslint --no-fix --max-warnings=0
           pnpm exec tsc --noEmit
           pnpm run version check
+      - name: Run MOD dependency regression tests
+        run: node --test scripts/game/resource-dependencies.test.mjs
       - name: Check backend
         working-directory: src-tauri
         run: cargo check --locked --tests

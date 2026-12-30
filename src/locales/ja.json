@@ -486,6 +486,28 @@
       "content": "このキャラクターを削除しますか。この操作は取り消せません！"
     }
   },
+  "DependencyPlan": {
+    "title": "Mod と前提 Mod のダウンロード",
+    "loading": "必須の前提 Mod を確認しています…",
+    "summary": "{{gameVersion}} · {{loader}} · 必須の前提 Mod：{{count}} 件",
+    "main": "メイン Mod",
+    "required": "必須の前提 Mod",
+    "ready": "ダウンロード待ち",
+    "installed": "インストール済み",
+    "unresolved": "一致なし",
+    "blocked": "一部の必須の前提 Mod に一致するファイルが見つからないため、一括ダウンロードできません。各項目を開いて手動で確認してください。",
+    "batch": "一括ダウンロード（{{count}} ファイル）",
+    "onlyMain": "メイン Mod のみダウンロード",
+    "noRequired": "ダウンロードが必要な前提 Mod はありません。",
+    "genericError": "前提 Mod を確認できませんでした。もう一度お試しください。",
+    "retry": "再試行",
+    "conflict": "2 つのダウンロードのファイル名が同一のため、キューへの追加を中止しました。",
+    "optional": "その他の関連 Mod（自動ダウンロードなし）",
+    "parent": "{{name}} から参照",
+    "target": "互換性の対象",
+    "destination": "ダウンロード先",
+    "chooseTarget": "メインファイルと互換性のある Minecraft のバージョンとローダーを選択してください。"
+  },
   "DevToolbar": {
     "tooltip": "開発ツールバー"
   },

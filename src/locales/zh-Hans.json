@@ -486,6 +486,28 @@
       "content": "确定要删除角色“{{name}}”吗？这一操作不可逆！"
     }
   },
+  "DependencyPlan": {
+    "title": "下载 MOD 与前置",
+    "loading": "正在检查必需前置…",
+    "summary": "{{gameVersion}} · {{loader}} · {{count}} 个必需前置",
+    "main": "主 MOD",
+    "required": "必需前置",
+    "ready": "待下载",
+    "installed": "已安装",
+    "unresolved": "未匹配",
+    "blocked": "部分必需前置未能匹配，无法一键下载。可点开条目手动查看。",
+    "batch": "一键下载（{{count}} 个文件）",
+    "onlyMain": "仅下载主 MOD",
+    "noRequired": "没有需要下载的必需前置。",
+    "genericError": "无法完成前置检查，请重试。",
+    "retry": "重试",
+    "conflict": "两个下载文件使用了同一文件名，已停止加入队列。",
+    "optional": "其他关联（不自动下载）",
+    "parent": "由 {{name}} 引用",
+    "target": "兼容目标",
+    "destination": "下载到",
+    "chooseTarget": "请选择与主文件兼容的 Minecraft 版本和加载器。"
+  },
   "DevToolbar": {
     "tooltip": "开发工具栏"
   },

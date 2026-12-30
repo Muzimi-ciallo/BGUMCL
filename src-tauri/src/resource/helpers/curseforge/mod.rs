@@ -154,6 +154,9 @@ pub async fn fetch_resource_version_packs_curseforge(
   app: &AppHandle,
   query: &OtherResourceVersionPackQuery,
 ) -> BGUMCLResult<Vec<OtherResourceVersionPack>> {
+  if query.version_id.is_some() {
+    return Err(ResourceError::NoDownloadApi.into());
+  }
   let mut aggregated_files: Vec<CurseForgeFileInfo> = Vec::new();
   let mut page = 0;
   let page_size = 50;

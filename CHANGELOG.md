@@ -9,6 +9,8 @@ BGUMCL follows [Semantic Versioning 2.0.0](http://semver.org/).
 - 修复新版 Forge 安装器中本地生成的依赖被误当作网络下载，导致 relative URL without a base 的问题。
 - 安装结束前校验 Forge 本地生成依赖的文件大小和 SHA-1，失败状态可恢复。
 - 补全继续创建游戏实例失败的多语言提示。
+- 修复 MOD 下载结果列表无法使用鼠标滚轮滚动，以及多层前置依赖弹窗被遮挡的问题。
+- 新增 MOD 必需前置依赖总览与一键下载，支持递归解析、兼容版本匹配、去重及已安装文件校验。
 
 ## 1.4.15
 

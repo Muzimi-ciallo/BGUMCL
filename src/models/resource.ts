@@ -47,11 +47,16 @@ export interface OtherResourceFileInfo {
   fileName: string;
   dependencies: OtherResourceDependency[];
   loader?: string; // "forge", "fabric", "iris", "optifine", etc.
+  versionId?: string; // Modrinth version ID or CurseForge file ID
+  primary?: boolean; // Recommended file among a version's attachments
+  loaders?: string[]; // Complete loader compatibility for this file
 }
 
 export interface OtherResourceDependency {
   resourceId: string;
   relation: DependencyType;
+  versionId?: string; // Exact required Modrinth version, if specified
+  fileName?: string; // External/file-only dependency, if supplied by Modrinth
   resource?: OtherResourceInfo;
 }
 

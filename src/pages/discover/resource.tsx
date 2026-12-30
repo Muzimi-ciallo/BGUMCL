@@ -20,6 +20,7 @@ export const ResourcePage = () => {
     >
       <Box
         flex="1"
+        minH={0}
         bg="chakra-body-bg"
         borderWidth="1px"
         borderRadius="lg"

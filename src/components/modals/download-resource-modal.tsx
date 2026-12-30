@@ -1,5 +1,4 @@
 import {
-  Flex,
   HStack,
   Icon,
   Modal,
@@ -112,17 +111,15 @@ const DownloadResourceModal: React.FC<DownloadResourceModalProps> = ({
           </HStack>
         </ModalHeader>
         <ModalCloseButton />
-        <Flex flexGrow="1" flexDir="column">
-          <ModalBody>
-            <ResourceDownloader
-              // key={selectedResourceType}
-              resourceType={selectedResourceType}
-              initialSearchQuery={initialSearchQuery}
-              initialDownloadSource={initialDownloadSource}
-              curInstance={curInstance}
-            />
-          </ModalBody>
-        </Flex>
+        <ModalBody flex="1" minH={0} overflow="hidden">
+          <ResourceDownloader
+            // key={selectedResourceType}
+            resourceType={selectedResourceType}
+            initialSearchQuery={initialSearchQuery}
+            initialDownloadSource={initialDownloadSource}
+            curInstance={curInstance}
+          />
+        </ModalBody>
       </ModalContent>
     </Modal>
   );

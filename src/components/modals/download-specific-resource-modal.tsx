@@ -26,8 +26,9 @@ import {
   VStack,
   useDisclosure,
 } from "@chakra-ui/react";
-import { downloadDir, join } from "@tauri-apps/api/path";
+import { dirname, downloadDir, join } from "@tauri-apps/api/path";
 import { save } from "@tauri-apps/plugin-dialog";
+import { exists, readFile, stat } from "@tauri-apps/plugin-fs";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useRouter } from "next/router";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -48,6 +49,7 @@ import { OptionItem, OptionItemGroup } from "@/components/common/option-item";
 import { Section } from "@/components/common/section";
 import InstancesView from "@/components/instances-view";
 import MCVersionNumberHelper from "@/components/mc-version-number-helper";
+import AlertResourceDependencyModal from "@/components/modals/alert-resource-dependency-modal";
 import { useLauncherConfig } from "@/contexts/config";
 import { useGlobalData } from "@/contexts/global-data";
 import { useSharedModals } from "@/contexts/shared-modal";
@@ -69,7 +71,15 @@ import { TaskService } from "@/services/task";
 import cardStyles from "@/styles/card.module.css";
 import { ISOToDate } from "@/utils/datetime";
 import { translateTag } from "@/utils/resource";
+import type { DependencyPlanRow } from "@/utils/resource-dependencies";
 import { formatDisplayCount, sanitizeFileName } from "@/utils/string";
+
+interface DownloadTarget {
+  dir: string;
+  rootPath: string;
+  mode: "file" | "instance";
+  instance?: InstanceSummary;
+}
 
 interface DownloadSpecificResourceModalProps extends Omit<
   ModalProps,
@@ -79,6 +89,7 @@ interface DownloadSpecificResourceModalProps extends Omit<
   curInstanceMajorVersion?: string;
   curInstanceVersion?: string;
   curInstanceModLoader?: ModLoaderType;
+  isDependency?: boolean;
 }
 
 // Resource version list with single-select; action buttons vary by type.
@@ -91,6 +102,7 @@ const DownloadSpecificResourceModal: React.FC<
   curInstanceMajorVersion,
   curInstanceVersion,
   curInstanceModLoader,
+  isDependency = false,
   ...modalProps
 }) => {
   const { t } = useTranslation();
@@ -121,7 +133,12 @@ const DownloadSpecificResourceModal: React.FC<
 
   const { getGameVersionList, isGameVersionListLoading, getInstanceList } =
     useGlobalData();
-  const { openSharedModal, closeSharedModal } = useSharedModals();
+  const { closeSharedModal } = useSharedModals();
+  const [target, setTarget] = useState<DownloadTarget | null>(null);
+  const [childResource, setChildResource] = useState<OtherResourceInfo | null>(
+    null
+  );
+  const { onClose } = modalProps;
   const {
     isOpen: isInstanceSelectorPopoverOpen,
     onOpen: onInstanceSelectorPopoverOpen,
@@ -227,34 +244,6 @@ const DownloadSpecificResourceModal: React.FC<
     [addPrefix, resource.translatedName]
   );
 
-  // resource dependencies alert
-  const withDependencyCheck = useCallback(
-    (action: () => void) => {
-      if (!selectedItem) return;
-      if (selectedItem.dependencies.length > 0 && !isModpack) {
-        openSharedModal("alert-resource-dependency", {
-          dependencies: selectedItem.dependencies,
-          downloadSource: resource.source as OtherResourceSource,
-          curInstanceMajorVersion,
-          curInstanceVersion,
-          curInstanceModLoader,
-          downloadOriginalResource: action,
-        });
-      } else {
-        action();
-      }
-    },
-    [
-      selectedItem,
-      isModpack,
-      resource.source,
-      openSharedModal,
-      curInstanceMajorVersion,
-      curInstanceVersion,
-      curInstanceModLoader,
-    ]
-  );
-
   // for the "download" button (save dialog), get default download path:
   // on instance page use the instance's subdir
   // modpacks always use system download dir
@@ -274,84 +263,167 @@ const DownloadSpecificResourceModal: React.FC<
     return downloadDir();
   }, [isModpack, routeInstanceId, dirType, toast]);
 
-  const handleDownload = useCallback(() => {
-    if (!selectedItem) return;
-    withDependencyCheck(async () => {
-      const dir = await getDefaultDownloadPath();
-      const fileName = getSelectedFileName(selectedItem);
-      const savepath = await save({ defaultPath: await join(dir, fileName) });
-      if (!savepath) return;
-      // use "modpack-wo-install" group to prevent auto-triggering install
-      const taskGroup = isModpack ? "modpack-wo-install" : resource.type;
-      handleScheduleProgressiveTaskGroup(taskGroup, [
-        {
-          src: selectedItem.downloadUrl,
-          dest: savepath,
-          sha1: selectedItem.sha1,
+  const submitDownloads = async (
+    dest: DownloadTarget,
+    rows: DependencyPlanRow[]
+  ) => {
+    if (!selectedItem) return false;
+    try {
+      const params: TaskParam[] = [];
+      for (const row of rows) {
+        if (row.status !== "ready" || !row.file)
+          throw new Error(t("DependencyPlan.genericError"));
+        const name = sanitizeFileName(
+          addPrefix && row.resource?.translatedName
+            ? `[${row.resource.translatedName}] ${row.file.fileName}`
+            : row.file.fileName
+        );
+        if (!name) throw new Error(t("DependencyPlan.genericError"));
+        const path = await join(dest.dir, name);
+        params.push({
+          src: row.file.downloadUrl,
+          dest: path,
+          sha1: row.file.sha1,
           taskType: TaskTypeEnums.Download,
-        },
-      ]);
-      closeSharedModal("download-specific-resource");
+        });
+      }
+      params.push({
+        src: selectedItem.downloadUrl,
+        dest: dest.rootPath,
+        sha1: selectedItem.sha1,
+        taskType: TaskTypeEnums.Download,
+      });
+      const paths = params.map((p) =>
+        p.dest.replaceAll("\\", "/").toLowerCase()
+      );
+      if (new Set(paths).size !== paths.length)
+        throw new Error(t("DependencyPlan.conflict"));
+      // Compare paths before skipping exact files. A name collision is never a substitute for matching content.
+      const pending: TaskParam[] = [];
+      for (const task of params) {
+        const isRoot = task === params[params.length - 1];
+        if (
+          (!isRoot || (target && dest.mode === "instance")) &&
+          (await exists(task.dest))
+        ) {
+          const meta = await stat(task.dest);
+          if (
+            meta.isFile &&
+            meta.size <= 64 * 1024 * 1024 &&
+            task.sha1 &&
+            /^[a-f0-9]{40}$/i.test(task.sha1)
+          ) {
+            const bytes = await readFile(task.dest);
+            const hash = Array.from(
+              new Uint8Array(await crypto.subtle.digest("SHA-1", bytes)),
+              (n) => n.toString(16).padStart(2, "0")
+            ).join("");
+            if (hash === task.sha1.toLowerCase()) continue;
+          }
+          throw new Error(t("DependencyPlan.existing", { name: task.dest }));
+        }
+        pending.push(task);
+      }
+      if (pending.length) {
+        const group =
+          isModpack && dest.mode === "file"
+            ? "modpack-wo-install"
+            : resource.type;
+        const response = await TaskService.scheduleProgressiveTaskGroup(
+          group,
+          pending
+        );
+        if (response.status !== "success") {
+          toast({
+            title: response.message,
+            description: response.details,
+            status: "error",
+          });
+          return false;
+        }
+      }
+      setTarget(null);
+      onClose();
       if (isModpack) closeSharedModal("download-modpack");
-      router.push("/downloads");
-    });
-  }, [
-    selectedItem,
-    withDependencyCheck,
-    getDefaultDownloadPath,
-    getSelectedFileName,
-    isModpack,
-    resource.type,
-    handleScheduleProgressiveTaskGroup,
-    closeSharedModal,
-    router,
-  ]);
+      if (dest.mode === "file" && !isDependency) void router.push("/downloads");
+      return true;
+    } catch (error) {
+      toast({
+        title: t("DependencyPlan.genericError"),
+        description: String(error),
+        status: "error",
+      });
+      return false;
+    }
+  };
 
-  const handleInstallToInstance = useCallback(
-    async (instance: InstanceSummary) => {
-      if (!selectedItem) return;
+  const reviewOrSubmit = (dest: DownloadTarget) => {
+    if (
+      resource.type === OtherResourceType.Mod &&
+      selectedItem?.dependencies.length
+    )
+      setTarget(dest);
+    else void submitDownloads(dest, []);
+  };
+
+  const handleDownload = async () => {
+    if (!selectedItem) return;
+    try {
+      const path = await save({
+        defaultPath: await join(
+          await getDefaultDownloadPath(),
+          getSelectedFileName(selectedItem)
+        ),
+      });
+      if (path)
+        reviewOrSubmit({
+          dir: await dirname(path),
+          rootPath: path,
+          mode: "file",
+        });
+    } catch (error) {
+      toast({
+        title: t("DependencyPlan.genericError"),
+        description: String(error),
+        status: "error",
+      });
+    }
+  };
+
+  const handleInstallToInstance = async (instance: InstanceSummary) => {
+    if (!selectedItem) return;
+    try {
       const response = await InstanceService.retrieveInstanceSubdirPath(
         instance.id,
         dirType
       );
-      if (response.status === "success") {
-        const destPath = await join(
-          response.data,
-          getSelectedFileName(selectedItem)
-        );
-        handleScheduleProgressiveTaskGroup(resource.type, [
-          {
-            src: selectedItem.downloadUrl,
-            dest: destPath,
-            sha1: selectedItem.sha1,
-            taskType: TaskTypeEnums.Download,
-          },
-        ]);
-        modalProps.onClose();
-      } else {
+      if (response.status !== "success") {
         toast({
           title: response.message,
           description: response.details,
           status: "error",
         });
+        return;
       }
-    },
-    [
-      selectedItem,
-      dirType,
-      getSelectedFileName,
-      resource.type,
-      handleScheduleProgressiveTaskGroup,
-      modalProps,
-      toast,
-    ]
-  );
+      reviewOrSubmit({
+        dir: response.data,
+        rootPath: await join(response.data, getSelectedFileName(selectedItem)),
+        instance,
+        mode: "instance",
+      });
+    } catch (error) {
+      toast({
+        title: t("DependencyPlan.genericError"),
+        description: String(error),
+        status: "error",
+      });
+    }
+  };
 
-  const handleInstallToCurrentInstance = useCallback(() => {
-    if (!routeInstanceId) return;
+  const handleInstallToCurrentInstance = () => {
     const instance = getInstanceList()?.find((i) => i.id === routeInstanceId);
-    if (instance) handleInstallToInstance(instance);
-  }, [routeInstanceId, getInstanceList, handleInstallToInstance]);
+    if (instance) void handleInstallToInstance(instance);
+  };
 
   const handleInstallModpack = useCallback(async () => {
     if (!selectedItem) return;
@@ -367,12 +439,13 @@ const DownloadSpecificResourceModal: React.FC<
         taskType: TaskTypeEnums.Download,
       },
     ]);
-    closeSharedModal("download-specific-resource");
+    onClose();
     closeSharedModal("download-modpack");
     router.push("/downloads");
   }, [
     selectedItem,
     config.download.cache.directory,
+    onClose,
     handleScheduleProgressiveTaskGroup,
     closeSharedModal,
     router,
@@ -637,8 +710,86 @@ const DownloadSpecificResourceModal: React.FC<
     );
   }, [modalProps.isOpen, getRecommendedFiles]);
 
+  // Keep each resource's version selection and parent dependency list while
+  // only the current step owns a Chakra focus/scroll lock.
+  if (modalProps.isOpen && target && selectedItem) {
+    const sameFile = (item: OtherResourceFileInfo) =>
+      item === selectedItem ||
+      (item.sha1 && item.sha1 === selectedItem.sha1) ||
+      (item.downloadUrl && item.downloadUrl === selectedItem.downloadUrl);
+    const packs = versionPacks.filter((p) => p.items.some(sameFile));
+    const versions = Array.from(new Set(packs.map((p) => p.name)));
+    const advertised = Array.from(
+      new Set(
+        packs
+          .flatMap((p) =>
+            p.items
+              .filter(sameFile)
+              .flatMap((i) =>
+                (i.loaders?.length
+                  ? i.loaders
+                  : i.loader
+                    ? [i.loader]
+                    : []
+                ).map((l) => l.toLowerCase())
+              )
+          )
+          .filter(Boolean)
+      )
+    );
+    const loaders = Object.values(ModLoaderType).filter(
+      (l) =>
+        l !== ModLoaderType.Unknown &&
+        (!advertised.length || advertised.includes(l.toLowerCase()))
+    );
+    return (
+      <>
+        <AlertResourceDependencyModal
+          isOpen={!childResource}
+          onClose={() => setTarget(null)}
+          file={selectedItem}
+          resource={resource}
+          directory={target.dir}
+          instance={target.instance}
+          versions={versions}
+          loaders={loaders}
+          initialVersion={
+            curInstanceVersion && versions.includes(curInstanceVersion)
+              ? curInstanceVersion
+              : undefined
+          }
+          initialLoader={
+            selectedModLoader !== "All" && loaders.includes(selectedModLoader)
+              ? selectedModLoader
+              : undefined
+          }
+          onQueue={(rows) => submitDownloads(target, rows)}
+          onOpenDependency={setChildResource}
+        />
+        {childResource && (
+          <DownloadSpecificResourceModal
+            key={childResource.id}
+            isOpen
+            onClose={() => setChildResource(null)}
+            resource={childResource}
+            curInstanceMajorVersion={
+              target.instance?.majorVersion || curInstanceMajorVersion
+            }
+            curInstanceVersion={target.instance?.version || curInstanceVersion}
+            curInstanceModLoader={
+              target.instance?.modLoader.loaderType || curInstanceModLoader
+            }
+            isDependency
+          />
+        )}
+      </>
+    );
+  }
+
   return (
     <Modal
+      portalProps={{ appendToParentPortal: false }}
+      motionPreset="none"
       scrollBehavior="inside"
       size={{ base: "2xl", lg: "3xl", xl: "4xl" }}
       autoFocus={false}
@@ -657,7 +808,7 @@ const DownloadSpecificResourceModal: React.FC<
           })}
         </ModalHeader>
         <ModalCloseButton />
-        <ModalBody>
+        <ModalBody minH={0} overflowY="auto" overscrollBehaviorY="contain">
           <Card
             className={cardStyles["card-front"]}
             mt={-2}
@@ -828,7 +979,7 @@ const DownloadSpecificResourceModal: React.FC<
             })()
           )}
         </ModalBody>
-        <ModalFooter gap={2}>
+        <ModalFooter gap={2} flexShrink={0} flexWrap="wrap">
           <Button variant="ghost" onClick={modalProps.onClose}>
             {t("DownloadSpecificResourceModal.button.cancel")}
           </Button>
@@ -851,9 +1002,7 @@ const DownloadSpecificResourceModal: React.FC<
                   variant={routeInstanceId ? "ghost" : undefined}
                   colorScheme={routeInstanceId ? undefined : primaryColor}
                   isDisabled={!selectedItem}
-                  onClick={() =>
-                    withDependencyCheck(onInstanceSelectorPopoverOpen)
-                  }
+                  onClick={onInstanceSelectorPopoverOpen}
                 >
                   {t("DownloadSpecificResourceModal.button.installToInstance")}
                 </Button>
@@ -886,9 +1035,7 @@ const DownloadSpecificResourceModal: React.FC<
             <Button
               colorScheme={primaryColor}
               isDisabled={!selectedItem}
-              onClick={() =>
-                withDependencyCheck(handleInstallToCurrentInstance)
-              }
+              onClick={handleInstallToCurrentInstance}
             >
               {t(
                 "DownloadSpecificResourceModal.button.installToCurrentInstance"

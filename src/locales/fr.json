@@ -486,6 +486,28 @@
       "content": "Êtes-vous sûr de vouloir supprimer le joueur « {{name}} » ? Cette action est irréversible !"
     }
   },
+  "DependencyPlan": {
+    "title": "Télécharger le mod et ses dépendances",
+    "loading": "Recherche des dépendances obligatoires…",
+    "summary": "{{gameVersion}} · {{loader}} · Dépendances obligatoires : {{count}}",
+    "main": "Mod principal",
+    "required": "Dépendances obligatoires",
+    "ready": "Prêt à télécharger",
+    "installed": "Installé",
+    "unresolved": "Aucune correspondance",
+    "blocked": "Certaines dépendances obligatoires n'ont pas été trouvées. Le téléchargement en un clic est indisponible. Ouvrez les entrées pour les vérifier manuellement.",
+    "batch": "Tout télécharger ({{count}} fichiers)",
+    "onlyMain": "Télécharger uniquement le mod principal",
+    "noRequired": "Aucune dépendance obligatoire n'est à télécharger.",
+    "genericError": "Impossible de vérifier les dépendances. Veuillez réessayer.",
+    "retry": "Réessayer",
+    "conflict": "Deux téléchargements portent le même nom de fichier. Aucun ajout à la file d'attente.",
+    "optional": "Autres relations (sans téléchargement automatique)",
+    "parent": "Requis par {{name}}",
+    "target": "Cible de compatibilité",
+    "destination": "Télécharger dans",
+    "chooseTarget": "Sélectionnez une version de Minecraft et un chargeur compatibles avec le fichier principal."
+  },
   "DevToolbar": {
     "tooltip": "Barre d'outils de développement"
   },

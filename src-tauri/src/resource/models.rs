@@ -73,6 +73,7 @@ pub enum OtherResourceRequestType<'a, P> {
 pub enum OtherResourceApiEndpoint {
   Search,
   VersionPack,
+  VersionById,
   FromLocal,
   ById,
   TranslateDesc,
@@ -128,6 +129,8 @@ pub struct OtherResourceVersionPackQuery {
   pub game_versions: Vec<String>,
   #[serde(default)]
   pub resource_type: String,
+  #[serde(default)]
+  pub version_id: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Deserialize, Serialize, Default)]
@@ -143,6 +146,12 @@ pub struct OtherResourceFileInfo {
   pub file_name: String,
   pub dependencies: Vec<OtherResourceDependency>,
   pub loader: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub version_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub primary: Option<bool>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub loaders: Option<Vec<String>>,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Deserialize, Serialize, Default)]
@@ -150,6 +159,10 @@ pub struct OtherResourceFileInfo {
 pub struct OtherResourceDependency {
   pub resource_id: String,
   pub relation: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub version_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub file_name: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Deserialize, Serialize, Default)]

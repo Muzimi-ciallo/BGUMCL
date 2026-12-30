@@ -486,6 +486,28 @@
       "content": "Confirm delete the player \"{{name}}\" ? This cannot be undone!"
     }
   },
+  "DependencyPlan": {
+    "title": "Download Mod and Dependencies",
+    "loading": "Checking required dependencies…",
+    "summary": "{{gameVersion}} · {{loader}} · Required dependencies: {{count}}",
+    "main": "Main Mod",
+    "required": "Required Dependencies",
+    "ready": "Ready to Download",
+    "installed": "Installed",
+    "unresolved": "No Match",
+    "blocked": "Some required dependencies could not be matched. One-click download is unavailable. Open the entries to check them manually.",
+    "batch": "Download All ({{count}} files)",
+    "onlyMain": "Download Main Mod Only",
+    "noRequired": "No required dependencies need to be downloaded.",
+    "genericError": "Failed to check dependencies. Please try again.",
+    "retry": "Retry",
+    "conflict": "Two downloads have the same filename. Nothing was added to the queue.",
+    "optional": "Other Relations (Not Downloaded Automatically)",
+    "parent": "Required by {{name}}",
+    "target": "Compatibility Target",
+    "destination": "Download to",
+    "chooseTarget": "Select a Minecraft version and loader compatible with the main file."
+  },
   "DevToolbar": {
     "tooltip": "Dev Toolbar"
   },

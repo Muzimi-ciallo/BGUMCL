@@ -1,5 +1,6 @@
 import {
   Avatar,
+  Box,
   Button,
   HStack,
   Modal,
@@ -10,260 +11,413 @@ import {
   ModalHeader,
   ModalOverlay,
   ModalProps,
+  Select,
   Tag,
   Text,
   VStack,
 } from "@chakra-ui/react";
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { LuDownload, LuGlobe, LuUpload } from "react-icons/lu";
 import { BeatLoader } from "react-spinners";
 import { OptionItem } from "@/components/common/option-item";
 import { useLauncherConfig } from "@/contexts/config";
-import { useSharedModals } from "@/contexts/shared-modal";
 import { ModLoaderType } from "@/enums/instance";
-import { OtherResourceSource } from "@/enums/resource";
-import { OtherResourceDependency } from "@/models/resource";
+import { DependencyType, OtherResourceSource } from "@/enums/resource";
+import { InstanceSummary } from "@/models/instance/misc";
+import {
+  OtherResourceDependency,
+  OtherResourceFileInfo,
+  OtherResourceInfo,
+} from "@/models/resource";
 import { ResourceService } from "@/services/resource";
-import { ISOToDate } from "@/utils/datetime";
-import { formatDisplayCount } from "@/utils/string";
+import {
+  applyInstalledDependencyFiles,
+  enabledInstalledSha1s,
+  retrieveInstalledModFiles,
+} from "@/utils/installed-dependencies";
+import {
+  DependencyPlan,
+  DependencyPlanRow,
+  requiredDependencyBatch,
+  resolveRequiredDependencies,
+} from "@/utils/resource-dependencies";
 
 interface AlertResourceDependencyModalProps extends Omit<
   ModalProps,
   "children"
 > {
-  dependencies: OtherResourceDependency[];
-  downloadSource: OtherResourceSource;
-  curInstanceMajorVersion?: string;
-  curInstanceVersion?: string;
-  curInstanceModLoader?: ModLoaderType;
-  downloadOriginalResource: () => void;
+  resource: OtherResourceInfo;
+  file: OtherResourceFileInfo;
+  directory: string;
+  instance?: InstanceSummary;
+  versions: string[];
+  loaders: ModLoaderType[];
+  initialVersion?: string;
+  initialLoader?: ModLoaderType;
+  onOpenDependency: (resource: OtherResourceInfo) => void;
+  onQueue: (rows: DependencyPlanRow[]) => Promise<boolean>;
 }
 
-const AlertResourceDependencyModal: React.FC<
-  AlertResourceDependencyModalProps
-> = ({
-  dependencies,
-  downloadSource,
-  curInstanceMajorVersion,
-  curInstanceVersion,
-  curInstanceModLoader,
-  downloadOriginalResource,
+export default function AlertResourceDependencyModal({
+  resource,
+  file,
+  directory,
+  instance,
+  versions,
+  loaders,
+  initialVersion,
+  initialLoader,
+  onOpenDependency,
+  onQueue,
   ...modalProps
-}) => {
+}: AlertResourceDependencyModalProps) {
   const { t } = useTranslation();
   const { config } = useLauncherConfig();
-  const primaryColor = config.appearance.theme.primaryColor;
-  const { openSharedModal } = useSharedModals();
-
-  const [dependencyList, setDependencyList] = useState<
-    OtherResourceDependency[]
-  >([]);
-  const [isLoading, setIsLoading] = useState<boolean>(true);
-
-  const fetchDependencyResources = useCallback(async () => {
-    setIsLoading(true);
-    try {
-      const promises = dependencies.map((dep) =>
-        ResourceService.fetchRemoteResourceById(downloadSource, dep.resourceId)
-      );
-
-      const responses = await Promise.all(promises);
-      const updatedDependencies: OtherResourceDependency[] = [];
-
-      dependencies.forEach((dep, index) => {
-        const response = responses[index];
-        if (response.status === "success") {
-          updatedDependencies.push({
-            ...dep,
-            resource: response.data,
-          });
-        } else {
-          updatedDependencies.push(dep);
-        }
-      });
-
-      setDependencyList(updatedDependencies);
-    } finally {
-      setIsLoading(false);
-    }
-  }, [dependencies, downloadSource]);
-
+  const color = config.appearance.theme.primaryColor;
+  const y = useRef(0);
+  const [gameVersion, setGameVersion] = useState(
+    instance?.version ||
+      initialVersion ||
+      (versions.length === 1 ? versions[0] : "")
+  );
+  const [loader, setLoader] = useState<ModLoaderType | "">(
+    instance?.modLoader.loaderType ||
+      initialLoader ||
+      (loaders.length === 1 ? loaders[0] : "")
+  );
+  const [plan, setPlan] = useState<DependencyPlan | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const [submitting, setSubmitting] = useState(false);
+  const inFlight = useRef(false);
+  const other = file.dependencies.filter(
+    (d) => d.relation !== DependencyType.Required
+  );
+  const targetOK = Boolean(
+    gameVersion &&
+    loader &&
+    loader !== ModLoaderType.Unknown &&
+    versions.includes(gameVersion) &&
+    loaders.includes(loader as ModLoaderType)
+  );
   useEffect(() => {
-    fetchDependencyResources();
-  }, [fetchDependencyResources]);
-
-  const renderDependencyItem = (dependency: OtherResourceDependency) => {
-    if (!dependency.resource) {
-      return (
-        <OptionItem
-          key={dependency.resourceId}
-          title={
-            <Text fontSize="xs-sm" className="ellipsis-text">
-              {t("AlertResourceDependencyModal.fallback.title", {
-                resourceId: dependency.resourceId,
-              })}
-            </Text>
-          }
-          titleExtra={
-            <Tag size="sm" colorScheme="orange" variant="subtle">
-              {t(
-                `AlertResourceDependencyModal.dependencyType.${dependency.relation}`
-              )}
-            </Tag>
-          }
-          description={
-            <Text fontSize="xs" className="secondary-text">
-              {t("AlertResourceDependencyModal.fallback.description")}
-            </Text>
-          }
-          prefixElement={
-            <Avatar
-              name={dependency.resourceId}
-              boxSize="42px"
-              borderRadius="4px"
-            />
-          }
-          fontWeight={400}
-        />
-      );
+    const abort = new AbortController();
+    setFailed(false);
+    setPlan(null);
+    if (!targetOK || !loader || !resource.source) return;
+    (async () => {
+      const localFiles =
+        instance &&
+        file.dependencies.some((d) => d.relation === DependencyType.Required)
+          ? await retrieveInstalledModFiles(instance.id, abort.signal)
+          : undefined;
+      if (abort.signal.aborted) return;
+      const next = await resolveRequiredDependencies({
+        resource,
+        file,
+        source: resource.source as OtherResourceSource,
+        gameVersion,
+        loader,
+        installedSha1: localFiles
+          ? enabledInstalledSha1s(localFiles)
+          : undefined,
+        signal: abort.signal,
+      });
+      if (!abort.signal.aborted)
+        setPlan(
+          localFiles ? applyInstalledDependencyFiles(next, localFiles) : next
+        );
+    })().catch(() => {
+      if (!abort.signal.aborted) setFailed(true);
+    });
+    return () => abort.abort();
+  }, [resource, file, instance, targetOK, gameVersion, loader, attempt]);
+  const openOther = async (dep: OtherResourceDependency) => {
+    if (dep.resource) {
+      onOpenDependency(dep.resource);
+      return;
     }
-
-    const resource = dependency.resource;
-    return (
-      <OptionItem
-        key={resource.id}
-        title={
-          <Text fontSize="xs-sm" className="ellipsis-text">
-            {resource.translatedName
-              ? `${resource.translatedName} | ${resource.name}`
-              : resource.name}
-          </Text>
-        }
-        titleExtra={
-          <Tag size="sm" colorScheme="orange" variant="subtle">
-            {t(
-              `AlertResourceDependencyModal.dependencyType.${dependency.relation}`
-            )}
-          </Tag>
-        }
-        description={
-          <VStack
-            fontSize="xs"
-            className="secondary-text"
-            spacing={1}
-            align="flex-start"
-            w="100%"
-          >
-            <Text overflow="hidden" className="ellipsis-text">
-              {resource.description}
-            </Text>
-            <HStack spacing={6}>
-              <HStack spacing={1}>
-                <LuUpload />
-                <Text>{ISOToDate(resource.lastUpdated)}</Text>
-              </HStack>
-              <HStack spacing={1}>
-                <LuDownload />
-                <Text>{formatDisplayCount(resource.downloads)}</Text>
-              </HStack>
-              {resource.source && (
-                <HStack spacing={1}>
-                  <LuGlobe />
-                  <Text>{resource.source}</Text>
-                </HStack>
-              )}
-            </HStack>
-          </VStack>
-        }
-        prefixElement={
-          <Avatar
-            src={resource.iconSrc}
-            name={resource.name}
-            boxSize="42px"
-            borderRadius="4px"
-          />
-        }
-        isFullClickZone
-        onClick={() => {
-          if (dependencies.length < 2) {
-            modalProps.onClose();
-          }
-          openSharedModal("download-specific-resource", {
-            resource,
-            curInstanceMajorVersion,
-            curInstanceVersion,
-            curInstanceModLoader,
-          });
-        }}
-        fontWeight={400}
-      />
+    if (!resource.source) return;
+    const result = await ResourceService.fetchRemoteResourceById(
+      resource.source,
+      dep.resourceId
     );
+    if (result.status === "success") onOpenDependency(result.data);
   };
-
+  const batch = requiredDependencyBatch(plan);
+  const ready = plan?.rows.filter((row) => row.status === "ready") || [];
+  const submit = async (rows: DependencyPlanRow[]) => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setSubmitting(true);
+    try {
+      await onQueue(rows);
+    } finally {
+      inFlight.current = false;
+      setSubmitting(false);
+    }
+  };
+  const displayName = (item: OtherResourceInfo) =>
+    config.general.general.language === "zh-Hans" &&
+    config.general.functionality.resourceTranslation &&
+    item.translatedName
+      ? `${item.translatedName} | ${item.name}`
+      : item.name;
   return (
     <Modal
+      portalProps={{ appendToParentPortal: false }}
+      motionPreset="none"
       scrollBehavior="inside"
-      size={{ base: "md", lg: "lg", xl: "xl" }}
+      size={{ base: "xl", lg: "2xl" }}
       returnFocusOnClose={false}
       {...modalProps}
+      closeOnEsc={!submitting}
+      closeOnOverlayClick={!submitting}
     >
       <ModalOverlay />
-      <ModalContent h="100%">
-        <ModalHeader>
-          {t("AlertResourceDependencyModal.header.title")}
-        </ModalHeader>
-        <ModalCloseButton />
-
+      <ModalContent maxH="calc(100vh - 2rem)" my={4}>
+        <ModalHeader>{t("DependencyPlan.title")}</ModalHeader>
+        <ModalCloseButton isDisabled={submitting} />
         <ModalBody
-          flex="1"
-          display="flex"
-          flexDirection="column"
+          minH={0}
           overflowY="auto"
-          onWheel={(e) => {
-            e.stopPropagation();
+          overscrollBehaviorY="contain"
+          pointerEvents={submitting ? "none" : undefined}
+          aria-busy={submitting}
+          onScroll={(e) => {
+            y.current = e.currentTarget.scrollTop;
+          }}
+          ref={(n) => {
+            if (n) n.scrollTop = y.current;
           }}
         >
-          {isLoading ? (
-            <VStack mt={8}>
-              <BeatLoader size={16} color="gray" />
-            </VStack>
-          ) : (
-            <VStack
-              spacing={2}
-              align="stretch"
-              maxH={{ base: "sm", md: "md", lg: "lg" }}
-              overflowY="auto"
-            >
-              <Text className="secondary-text" mb={2}>
-                {t("AlertResourceDependencyModal.description")}
+          <VStack align="stretch" spacing={3}>
+            <Box borderWidth="1px" borderRadius="md" px={3} py={2}>
+              <OptionItem
+                title={displayName(resource)}
+                titleExtra={
+                  <Tag size="sm" colorScheme={color}>
+                    {t("DependencyPlan.main")}
+                  </Tag>
+                }
+                description={file.fileName}
+                prefixElement={
+                  <Avatar
+                    size="sm"
+                    src={resource.iconSrc}
+                    name={resource.name}
+                    borderRadius="md"
+                  />
+                }
+              />
+              <Text
+                fontSize="xs"
+                mt={2}
+                className="secondary-text"
+                wordBreak="break-all"
+              >
+                {t("DependencyPlan.destination")}：{directory}
               </Text>
-              {dependencyList.map((dependency) =>
-                renderDependencyItem(dependency)
+            </Box>
+            <HStack spacing={2} flexWrap="wrap">
+              <Text fontSize="sm" fontWeight="semibold">
+                {t("DependencyPlan.target")}
+              </Text>
+              {instance ? (
+                <Tag>
+                  {instance.version} · {instance.modLoader.loaderType}
+                </Tag>
+              ) : (
+                <>
+                  <Select
+                    aria-label="Minecraft"
+                    size="xs"
+                    w="auto"
+                    value={gameVersion}
+                    onChange={(e) => {
+                      setPlan(null);
+                      setGameVersion(e.target.value);
+                    }}
+                    placeholder={!gameVersion ? "Minecraft" : undefined}
+                  >
+                    {versions.map((v) => (
+                      <option key={v}>{v}</option>
+                    ))}
+                  </Select>
+                  <Select
+                    aria-label="Mod loader"
+                    size="xs"
+                    w="auto"
+                    value={loader}
+                    onChange={(e) => {
+                      setPlan(null);
+                      setLoader(e.target.value as ModLoaderType);
+                    }}
+                    placeholder={!loader ? "Mod loader" : undefined}
+                  >
+                    {loaders.map((v) => (
+                      <option key={v}>{v}</option>
+                    ))}
+                  </Select>
+                </>
               )}
-            </VStack>
-          )}
+            </HStack>
+            <Text fontSize="sm" fontWeight="semibold">
+              {t("DependencyPlan.required")}
+            </Text>
+            {!targetOK && (
+              <Text fontSize="sm" color="orange.500">
+                {t(
+                  instance
+                    ? "DependencyPlan.blocked"
+                    : "DependencyPlan.chooseTarget"
+                )}
+              </Text>
+            )}
+            {targetOK && !plan && !failed && (
+              <HStack>
+                <BeatLoader size={6} color="gray" />
+                <Text fontSize="sm">{t("DependencyPlan.loading")}</Text>
+              </HStack>
+            )}
+            {failed && (
+              <HStack>
+                <Text fontSize="sm">{t("DependencyPlan.genericError")}</Text>
+                <Button size="xs" onClick={() => setAttempt((n) => n + 1)}>
+                  {t("DependencyPlan.retry")}
+                </Button>
+              </HStack>
+            )}
+            {plan && (
+              <>
+                <Text fontSize="xs" className="secondary-text">
+                  {t("DependencyPlan.summary", {
+                    count: plan.rows.length,
+                    gameVersion,
+                    loader,
+                  })}
+                </Text>
+                {plan.rows.length === 0 && (
+                  <Text fontSize="sm">{t("DependencyPlan.noRequired")}</Text>
+                )}
+                {plan.rows.map((row) => (
+                  <Box key={row.resourceId} borderBottomWidth="1px" pb={2}>
+                    <OptionItem
+                      title={
+                        row.resource
+                          ? displayName(row.resource)
+                          : row.resourceId
+                      }
+                      titleExtra={
+                        <Tag
+                          size="sm"
+                          colorScheme={
+                            row.status === "unresolved"
+                              ? "orange"
+                              : row.status === "installed"
+                                ? "green"
+                                : color
+                          }
+                        >
+                          {t("DependencyPlan." + row.status)}
+                        </Tag>
+                      }
+                      description={
+                        <VStack align="start" spacing={0}>
+                          <Text fontSize="xs" overflowWrap="anywhere">
+                            {row.reason || row.file?.fileName}
+                          </Text>
+                          {row.requiredBy.length > 0 && (
+                            <Text fontSize="xs" className="secondary-text">
+                              {t("DependencyPlan.parent", {
+                                name: row.requiredBy
+                                  .map((id) =>
+                                    id === resource.id || id === file.resourceId
+                                      ? resource.name
+                                      : plan.rows.find(
+                                          (r) => r.resourceId === id
+                                        )?.resource?.name || id
+                                  )
+                                  .join(", "),
+                              })}
+                            </Text>
+                          )}
+                        </VStack>
+                      }
+                      prefixElement={
+                        <Avatar
+                          size="sm"
+                          src={row.resource?.iconSrc}
+                          name={row.resource?.name || row.resourceId}
+                          borderRadius="md"
+                        />
+                      }
+                      isFullClickZone={Boolean(row.resource)}
+                      onClick={() => {
+                        if (row.resource) onOpenDependency(row.resource);
+                      }}
+                    />
+                  </Box>
+                ))}
+                {!plan.complete && (
+                  <Text fontSize="sm" color="orange.500">
+                    {t("DependencyPlan.blocked")}
+                  </Text>
+                )}
+              </>
+            )}
+            {other.length > 0 && (
+              <>
+                <Text fontSize="sm" fontWeight="semibold">
+                  {t("DependencyPlan.optional")}
+                </Text>
+                {other.map((d, i) => (
+                  <OptionItem
+                    key={d.resourceId + i}
+                    title={d.resource ? displayName(d.resource) : d.resourceId}
+                    titleExtra={
+                      <Tag size="sm">
+                        {t(
+                          "AlertResourceDependencyModal.dependencyType." +
+                            d.relation
+                        )}
+                      </Tag>
+                    }
+                    isFullClickZone
+                    onClick={() => void openOther(d)}
+                  />
+                ))}
+              </>
+            )}
+          </VStack>
         </ModalBody>
-
-        <ModalFooter flexShrink={0}>
-          <HStack spacing={3}>
-            <Button variant="ghost" onClick={modalProps.onClose}>
-              {t("AlertResourceDependencyModal.button.cancel")}
-            </Button>
-            <Button
-              colorScheme={primaryColor}
-              onClick={() => {
-                modalProps.onClose();
-                downloadOriginalResource();
-              }}
-            >
-              {t("AlertResourceDependencyModal.button.continue")}
-            </Button>
-          </HStack>
+        <ModalFooter flexWrap="wrap" gap={2} flexShrink={0}>
+          <Button
+            variant="ghost"
+            onClick={modalProps.onClose}
+            isDisabled={submitting}
+          >
+            {t("AlertResourceDependencyModal.button.cancel")}
+          </Button>
+          <Button
+            variant="outline"
+            isDisabled={submitting}
+            onClick={() => void submit([])}
+          >
+            {t("DependencyPlan.onlyMain")}
+          </Button>
+          <Button
+            colorScheme={color}
+            isLoading={submitting}
+            isDisabled={!targetOK || !batch}
+            onClick={() => {
+              if (targetOK && batch) void submit(batch);
+            }}
+          >
+            {t("DependencyPlan.batch", { count: 1 + ready.length })}
+          </Button>
         </ModalFooter>
       </ModalContent>
     </Modal>
   );
-};
-
-export default AlertResourceDependencyModal;
+}

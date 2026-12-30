@@ -486,6 +486,28 @@
       "content": "確定要刪除角色「{{name}}」嗎？這一操作不可逆！"
     }
   },
+  "DependencyPlan": {
+    "title": "下載模組與前置",
+    "loading": "正在檢查必需前置…",
+    "summary": "{{gameVersion}} · {{loader}} · {{count}} 個必需前置",
+    "main": "主模組",
+    "required": "必需前置",
+    "ready": "待下載",
+    "installed": "已安裝",
+    "unresolved": "未配對",
+    "blocked": "部分必需前置未能配對，無法一鍵下載。可點開項目手動查看。",
+    "batch": "一鍵下載（{{count}} 個檔案）",
+    "onlyMain": "僅下載主模組",
+    "noRequired": "沒有需要下載的必需前置。",
+    "genericError": "無法完成前置檢查，請重試。",
+    "retry": "重試",
+    "conflict": "兩個下載檔案使用了相同的檔案名稱，已停止加入佇列。",
+    "optional": "其他關聯（不自動下載）",
+    "parent": "由 {{name}} 引用",
+    "target": "相容目標",
+    "destination": "下載至",
+    "chooseTarget": "請選擇與主檔案相容的 Minecraft 版本及載入器。"
+  },
   "DevToolbar": {
     "tooltip": "開發工具列"
   },

@@ -592,6 +592,44 @@ pub async fn add_game_server(
   Ok(())
 }
 
+/// Scan the selected instance without creating directories or reading user-supplied paths.
+#[tauri::command]
+pub async fn retrieve_installed_mod_files(
+  app: AppHandle,
+  instance_id: String,
+) -> BGUMCLResult<Vec<crate::instance::helpers::mods::installed_hashes::InstalledModFile>> {
+  let instance = {
+    let binding = app.state::<Mutex<HashMap<String, Instance>>>();
+    let state = binding.lock()?;
+    state
+      .get(&instance_id)
+      .cloned()
+      .ok_or(InstanceError::InstanceNotFoundByID)?
+  };
+  let mods_dir = if get_instance_game_config(&app, &instance).version_isolation {
+    instance.version_path.join("mods")
+  } else {
+    instance
+      .version_path
+      .parent()
+      .and_then(Path::parent)
+      .ok_or(InstanceError::InvalidSourcePath)?
+      .join("mods")
+  };
+  let forge_style = matches!(
+    instance.mod_loader.loader_type,
+    ModLoaderType::Forge | ModLoaderType::NeoForge
+  );
+  tokio::task::spawn_blocking(move || {
+    crate::instance::helpers::mods::installed_hashes::scan_installed_mod_files(
+      &mods_dir,
+      forge_style,
+    )
+  })
+  .await
+  .map_err(|err| sjmcl_types::error::BGUMCLError(err.to_string()))?
+}
+
 #[tauri::command]
 pub async fn retrieve_local_mod_list(
   app: AppHandle,

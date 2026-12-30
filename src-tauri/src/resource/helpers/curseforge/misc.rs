@@ -144,6 +144,8 @@ pub fn get_curseforge_api(
       let mod_id = id.ok_or(ResourceError::ParseError)?;
       format!("{}/mods/{}/files", base_url, mod_id)
     }
+    // CurseForge file dependencies specify a project, not a pinned file.
+    OtherResourceApiEndpoint::VersionById => return Err(ResourceError::NoDownloadApi.into()),
     OtherResourceApiEndpoint::FromLocal => format!("{}/fingerprints/432", base_url),
     OtherResourceApiEndpoint::ById => {
       let mod_id = id.ok_or(ResourceError::ParseError)?;
@@ -368,9 +370,14 @@ impl From<(&CurseForgeFileInfo, Option<String>)> for OtherResourceFileInfo {
         .map(|dep| OtherResourceDependency {
           resource_id: dep.mod_id.to_string(),
           relation: cvt_id_to_dependency_type(dep.relation_type),
+          version_id: None,
+          file_name: None,
         })
         .collect(),
       loader,
+      version_id: Some(cf_file.id.to_string()),
+      primary: Some(true),
+      loaders: Some(extract_versions_and_loaders(&cf_file.game_versions).1),
     }
   }
 }
@@ -604,4 +611,54 @@ pub async fn translate_description_curseforge(
 
   // Only return Ok(None) when translation fails, to avoid blocking major functionality
   Ok(result.ok())
+}
+
+#[cfg(test)]
+mod dependency_metadata_tests {
+  use super::*;
+
+  #[test]
+  fn curseforge_paginated_metadata_retains_relation_and_loader_identifiers() {
+    let raw = r#"{"data":[{
+      "id": 5551234, "modId": 123456, "displayName": "Example 1.20.1",
+      "fileName": "example.jar", "releaseType": 1,
+      "hashes": [{"value":"1234","algo":1}],
+      "fileDate":"2024-07-01T00:00:00Z",
+      "downloadUrl":null, "downloadCount":123,
+      "gameVersions":["1.20.1","Forge","NeoForge"],
+      "dependencies":[
+        {"modId":100001,"relationType":1}, {"modId":100002,"relationType":2},
+        {"modId":100003,"relationType":3}, {"modId":100004,"relationType":4},
+        {"modId":100005,"relationType":5}, {"modId":100006,"relationType":6}
+      ]
+    }], "pagination":{"index":50,"pageSize":50,"totalCount":125}}"#;
+    let response: CurseForgeVersionPackSearchRes = serde_json::from_str(raw).unwrap();
+    assert_eq!(response.pagination.index, 50);
+    assert_eq!(response.pagination.total_count, 125);
+    let packs = map_curseforge_file_to_version_pack(response.data);
+    assert_eq!(packs[0].name, "1.20.1");
+    assert_eq!(packs[0].items.len(), 2);
+    for item in &packs[0].items {
+      assert_eq!(item.version_id.as_deref(), Some("5551234"));
+      assert_eq!(item.primary, Some(true));
+      assert_eq!(item.loaders.as_ref().unwrap(), &["Forge", "NeoForge"]);
+      assert_eq!(
+        item
+          .dependencies
+          .iter()
+          .map(|d| d.relation.as_str())
+          .collect::<Vec<_>>(),
+        [
+          "embedded",
+          "optional",
+          "required",
+          "tool",
+          "incompatible",
+          "include"
+        ]
+      );
+      assert!(item.dependencies.iter().all(|d| d.version_id.is_none()));
+      assert_eq!(item.dependencies[2].resource_id, "100003");
+    }
+  }
 }

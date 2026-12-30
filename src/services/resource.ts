@@ -112,7 +112,8 @@ export class ResourceService {
     modLoader: ModLoaderType | "All",
     gameVersions: string[],
     downloadSource: OtherResourceSource,
-    resourceType?: OtherResourceType
+    resourceType?: OtherResourceType,
+    versionId?: string
   ): Promise<InvokeResponse<OtherResourceVersionPack[]>> {
     return await invoke("fetch_resource_version_packs", {
       downloadSource,
@@ -121,6 +122,7 @@ export class ResourceService {
         modLoader,
         gameVersions,
         resourceType,
+        versionId,
       },
     });
   }

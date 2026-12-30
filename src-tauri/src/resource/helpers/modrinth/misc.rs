@@ -104,6 +104,14 @@ pub fn get_modrinth_api(
       let project_id = param.ok_or(ResourceError::ParseError)?;
       format!("{}/project/{}/version", base_url, project_id)
     }
+    OtherResourceApiEndpoint::VersionById => {
+      let id = param
+        .filter(|id| {
+          !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+        .ok_or(ResourceError::ParseError)?;
+      format!("{}/version/{}", base_url, id)
+    }
     OtherResourceApiEndpoint::FromLocal => {
       let hash = param.ok_or(ResourceError::ParseError)?;
       format!("{}/version_file/{}", base_url, hash)
@@ -165,9 +173,13 @@ structstruck::strike! {
 structstruck::strike! {
 #[strikethrough[derive(Deserialize, Debug)]]
   pub struct ModrinthVersionPack {
+    #[serde(default)]
+    pub id: Option<String>,
     pub project_id: String,
     pub dependencies: Vec<pub struct {
       pub project_id: Option<String>,
+      pub version_id: Option<String>,
+      pub file_name: Option<String>,
       pub dependency_type: String,
     }>,
     pub game_versions: Vec<String>,
@@ -207,6 +219,23 @@ pub fn map_modrinth_file_to_version_pack(
   res: Vec<ModrinthVersionPack>,
   resource_type: &str,
 ) -> Vec<OtherResourceVersionPack> {
+  map_modrinth_version_packs(res, resource_type, false)
+}
+
+// Do not drop an exact version in case it uses a new/unsupported loader:
+// the caller still needs its project ID to explain the incompatibility.
+pub fn map_pinned_modrinth_version(
+  version: ModrinthVersionPack,
+  resource_type: &str,
+) -> Vec<OtherResourceVersionPack> {
+  map_modrinth_version_packs(vec![version], resource_type, true)
+}
+
+fn map_modrinth_version_packs(
+  res: Vec<ModrinthVersionPack>,
+  resource_type: &str,
+  include_all_loaders: bool,
+) -> Vec<OtherResourceVersionPack> {
   let mut version_packs = std::collections::HashMap::new();
   let is_modpack = resource_type == "modpack";
 
@@ -235,7 +264,7 @@ pub fn map_modrinth_file_to_version_pack(
       version
         .loaders
         .iter()
-        .filter(|loader| ALLOWED_LOADERS.contains(&loader.as_str()))
+        .filter(|loader| include_all_loaders || ALLOWED_LOADERS.contains(&loader.as_str()))
         .cloned()
         .collect::<Vec<_>>()
     };
@@ -326,9 +355,20 @@ impl From<(&ModrinthVersionPack, &ModrinthFileInfo, Option<String>)> for OtherRe
         .map(|d| OtherResourceDependency {
           resource_id: d.project_id.clone().unwrap_or_default(),
           relation: d.dependency_type.clone(),
+          version_id: d.version_id.clone(),
+          file_name: d.file_name.clone(),
         })
         .collect(),
       loader,
+      version_id: version.id.clone(),
+      primary: Some(file.primary),
+      loaders: Some(
+        version
+          .loaders
+          .iter()
+          .map(|loader| normalize_modrinth_loader(loader).unwrap_or_else(|| loader.clone()))
+          .collect(),
+      ),
     }
   }
 }
@@ -367,4 +407,98 @@ pub async fn translate_description_modrinth(
 
   // Only return Ok(None) when translation fails, to avoid blocking major functionality
   Ok(result.ok())
+}
+
+#[cfg(test)]
+mod dependency_metadata_tests {
+  use super::*;
+
+  // Modrinth API Iris 1.7.6 (version s5eFLITc): a pinned Sodium dependency.
+  const IRIS: &str = r#"{
+    "id": "s5eFLITc",
+    "project_id": "YL57xq9U",
+    "name": "Iris 1.7.6 for Minecraft 1.20.1",
+    "game_versions": ["1.20.1"],
+    "loaders": ["fabric", "quilt"],
+    "date_published": "2025-03-03T00:22:55.778804Z",
+    "downloads": 12236578,
+    "version_type": "release",
+    "files": [{
+      "hashes": {"sha1": "880c0b9ce38bb4997645793407c1801df83f4233"},
+      "url": "https://cdn.modrinth.com/data/YL57xq9U/versions/s5eFLITc/iris-1.7.6%2Bmc1.20.1.jar",
+      "filename": "iris-1.7.6+mc1.20.1.jar",
+      "primary": true
+    }],
+    "dependencies": [{
+      "version_id": "ryOMVRuG",
+      "project_id": "AANobbMI",
+      "file_name": null,
+      "dependency_type": "required"
+    }]
+  }"#;
+
+  #[test]
+  fn modrinth_pinned_dependency_and_multiloader_project_to_renderer() {
+    let payload: ModrinthVersionPack = serde_json::from_str(IRIS).unwrap();
+    let packs = map_modrinth_file_to_version_pack(vec![payload], "mod");
+    assert_eq!(packs.len(), 1);
+    assert_eq!(packs[0].name, "1.20.1");
+    assert_eq!(packs[0].items.len(), 2); // Existing one-row-per-loader behavior
+    for item in &packs[0].items {
+      let json = serde_json::to_value(item).unwrap();
+      assert_eq!(json["versionId"], "s5eFLITc");
+      assert_eq!(json["primary"], true);
+      assert_eq!(json["loaders"], serde_json::json!(["Fabric", "Quilt"]));
+      assert_eq!(json["dependencies"][0]["resourceId"], "AANobbMI");
+      assert_eq!(json["dependencies"][0]["versionId"], "ryOMVRuG");
+      assert_eq!(json["dependencies"][0]["relation"], "required");
+    }
+  }
+
+  #[test]
+  fn pinned_version_with_unsupported_loader_still_reports_project() {
+    let mut value: serde_json::Value = serde_json::from_str(IRIS).unwrap();
+    value["loaders"] = serde_json::json!(["unrecognized-loader"]);
+    let regular: ModrinthVersionPack = serde_json::from_value(value.clone()).unwrap();
+    assert!(map_modrinth_file_to_version_pack(vec![regular], "mod").is_empty());
+    let pinned: ModrinthVersionPack = serde_json::from_value(value).unwrap();
+    let packs = map_pinned_modrinth_version(pinned, "mod");
+    let file = &packs[0].items[0];
+    assert_eq!(file.resource_id, "YL57xq9U");
+    assert_eq!(file.version_id.as_deref(), Some("s5eFLITc"));
+    assert_eq!(file.loader.as_deref(), Some("unrecognized-loader"));
+  }
+
+  #[test]
+  fn modrinth_retains_version_only_external_file_and_non_required_relations() {
+    let mut value: serde_json::Value = serde_json::from_str(IRIS).unwrap();
+    value["dependencies"] = serde_json::json!([
+      {"project_id":null, "version_id":"ryOMVRuG", "dependency_type":"required"},
+      {"file_name":"external.jar", "dependency_type":"required"},
+      {"project_id":"example", "dependency_type":"optional"},
+      {"project_id":"example", "dependency_type":"incompatible"},
+      {"project_id":"example", "dependency_type":"embedded"}
+    ]);
+    let mut attachment = value["files"][0].clone();
+    attachment["primary"] = false.into();
+    attachment["filename"] = "additional.jar".into();
+    value["files"].as_array_mut().unwrap().push(attachment);
+    let payload: ModrinthVersionPack = serde_json::from_value(value).unwrap();
+    let packs = map_modrinth_file_to_version_pack(vec![payload], "mod");
+    let items = &packs[0].items;
+    assert_eq!(items.len(), 4);
+    assert_eq!(items.iter().filter(|f| f.primary == Some(true)).count(), 2);
+    let deps = &items[0].dependencies;
+    assert_eq!(deps[0].resource_id, "");
+    assert_eq!(deps[0].version_id.as_deref(), Some("ryOMVRuG"));
+    assert_eq!(deps[1].file_name.as_deref(), Some("external.jar"));
+    assert_eq!(deps[2].relation, "optional");
+    assert_eq!(deps[3].relation, "incompatible");
+    assert_eq!(deps[4].relation, "embedded");
+    assert_eq!(
+      get_modrinth_api(OtherResourceApiEndpoint::VersionById, Some("ryOMVRuG")).unwrap(),
+      "https://api.modrinth.com/v2/version/ryOMVRuG"
+    );
+    assert!(get_modrinth_api(OtherResourceApiEndpoint::VersionById, Some("../project")).is_err());
+  }
 }

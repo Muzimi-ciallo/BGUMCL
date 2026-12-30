@@ -144,6 +144,7 @@ pub async fn run() {
         instance::commands::retrieve_game_server_list,
         instance::commands::add_game_server,
         instance::commands::delete_game_server,
+        instance::commands::retrieve_installed_mod_files,
         instance::commands::retrieve_local_mod_list,
         instance::commands::retrieve_resource_pack_list,
         instance::commands::retrieve_server_resource_pack_list,
