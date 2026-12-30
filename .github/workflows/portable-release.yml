@@ -62,6 +62,40 @@ jobs:
           $hash = (Get-FileHash -LiteralPath "artifacts/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $name" | Set-Content -LiteralPath artifacts/SHA256SUMS.txt -Encoding utf8
           python -c "import pathlib,struct,zipfile,io; p=next(pathlib.Path('artifacts').glob('*.exe')); b=p.read_bytes(); assert b[-12:-8]==b'PORT'; start,size=struct.unpack('<II',b[-8:]); assert start+size==len(b)-12; z=zipfile.ZipFile(io.BytesIO(b[start:start+size])); assert z.testzip() is None; assert 'assets/icons/icon.png' in z.namelist(); assert any(n.startswith('assets/game/') for n in z.namelist()); print('Portable resource validation passed')"
+      - name: Smoke test first portable launch
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP "bgumcl-first-launch-$([guid]::NewGuid())"
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $sourceExe = Get-ChildItem -Path artifacts -Filter '*.exe' -File | Select-Object -First 1
+          $testExe = Join-Path $root $sourceExe.Name
+          Copy-Item -LiteralPath $sourceExe.FullName -Destination $testExe
+          $gameDir = Join-Path $root '.minecraft'
+          if (Test-Path -LiteralPath $gameDir) { throw 'Smoke test root is not fresh' }
+          $process = Start-Process -FilePath $testExe -WorkingDirectory $env:RUNNER_TEMP -WindowStyle Hidden -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(45)
+            do {
+              Start-Sleep -Milliseconds 500
+              $ready = (Test-Path -LiteralPath (Join-Path $root 'bgumcl.conf.json')) -and
+                (@('versions', 'assets', 'libraries') | Where-Object {
+                  -not (Test-Path -LiteralPath (Join-Path $gameDir $_) -PathType Container)
+                } | Measure-Object).Count -eq 0
+              $process.Refresh()
+              if ($process.HasExited -and -not $ready) {
+                throw "Launcher exited before initializing game folders (exit code $($process.ExitCode))"
+              }
+            } until ($ready -or (Get-Date) -ge $deadline)
+            if (-not $ready) { throw 'First launch did not initialize .minecraft and its core folders' }
+            Write-Host 'Fresh portable launcher initialized .minecraft/versions, assets, libraries and saved local config.'
+          } finally {
+            $process.Refresh()
+            if (-not $process.HasExited) {
+              [void]$process.CloseMainWindow()
+              if (-not $process.WaitForExit(5000)) { Stop-Process -Id $process.Id }
+            }
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: BGUMCL-windows-portable
